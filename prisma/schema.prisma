@@ -1,0 +1,64 @@
+generator client {
+  provider      = "prisma-client-js"
+  // "windows" lets a Linux/macOS build bundle the Windows query engine.
+  binaryTargets = ["native", "windows"]
+}
+
+datasource db {
+  provider = "sqlite"
+  // Literal path (relative to this schema file) so NO .env is required on
+  // any machine. Resolves to <project>/db/cuttiko.db.
+  url      = "file:../db/cuttiko.db"
+}
+
+/**
+ * Persisted settings (electron-store equivalent).
+ * `value` holds JSON-serialized setting values.
+ */
+model Setting {
+  key   String @id
+  value String
+}
+
+/**
+ * One clipping pipeline run (jobManager job record, persisted so results
+ * survive reloads).
+ */
+model Job {
+  id             String  @id
+  sourceType     String
+  sourceRef      String
+  title          String
+  status         String
+  phase          String  @default("validate")
+  percent        Float   @default(0)
+  detail         String  @default("")
+  runtimeLabel   String  @default("")
+  metaJson       String?
+  transcriptJson String?
+  settingsJson   String?
+  errorJson      String?
+  startedAt      DateTime
+  updatedAt      DateTime
+  clips          Clip[]
+}
+
+/**
+ * A materialized clip produced by a job.
+ */
+model Clip {
+  id         String  @id
+  jobId      String
+  job        Job     @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  idx        Int
+  start      Float
+  end        Float
+  duration   Float
+  title      String
+  reason     String
+  score      Float
+  filePath   String
+  srtPath    String
+  thumbPath  String?
+  srtContent String  @default("")
+}

@@ -1,0 +1,677 @@
+     1→/**
+     2→ * SettingsScreen: engines, default clip settings, export defaults, appearance
+     3→ * and diagnostics — anchored sections with a sticky side nav on large
+     4→ * screens. Every change persists immediately (no Save button).
+     5→ *
+     6→ * Exports: SettingsScreen.
+     7→ */
+     8→
+     9→'use client';
+    10→
+    11→import * as React from 'react';
+    12→import { motion } from 'framer-motion';
+    13→import { Copy, Loader2, RefreshCw } from 'lucide-react';
+    14→import { toast } from 'sonner';
+    15→
+    16→import { Badge } from '@/components/ui/badge';
+    17→import { Button } from '@/components/ui/button';
+    18→import { Card } from '@/components/ui/card';
+    19→import { Input } from '@/components/ui/input';
+    20→import { Label } from '@/components/ui/label';
+    21→import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group';
+    22→import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
+    23→import { Skeleton } from '@/components/ui/skeleton';
+    24→import { Slider } from '@/components/ui/slider';
+    25→import { Switch } from '@/components/ui/switch';
+    26→import { EngineCard } from '@/components/cuttiko/EngineCard';
+    27→import { pageEnter } from '@/lib/cuttiko/client/motion';
+    28→import { bytesHuman } from '@/lib/cuttiko/shared/format';
+    29→import { QUALITY_LABELS } from '@/lib/cuttiko/shared/presets';
+    30→import { cuttikoApi } from '@/lib/cuttiko/client/api';
+    31→import { useAppStore } from '@/stores/cuttiko/app';
+    32→import { useCapabilitiesStore } from '@/stores/cuttiko/capabilities';
+    33→import { useSettingsStore } from '@/stores/cuttiko/settings';
+    34→import { cn } from '@/lib/utils';
+    35→import type { ClipSettings, EngineStatus, ExportOptions, SystemInfo } from '@/lib/cuttiko/shared/types';
+    36→
+    37→/** Settings sections, in render order. */
+    38→const SECTIONS = [
+    39→  { id: 'engines', label: 'Engines' },
+    40→  { id: 'clips', label: 'Clip settings' },
+    41→  { id: 'export', label: 'Export defaults' },
+    42→  { id: 'appearance', label: 'Appearance' },
+    43→  { id: 'diagnostics', label: 'Diagnostics' },
+    44→] as const;
+    45→
+    46→type SectionId = (typeof SECTIONS)[number]['id'];
+    47→
+    48→const THEMES: ReadonlyArray<'dark' | 'light' | 'system'> = ['dark', 'light', 'system'];
+    49→const ASPECTS: readonly ExportOptions['aspect'][] = ['original', 'vertical'];
+    50→const CAPTION_MODES: readonly ExportOptions['captions'][] = ['none', 'srt', 'burned', 'both'];
+    51→const HEIGHTS: readonly ExportOptions['maxHeight'][] = [480, 720, 1080, 2160];
+    52→const QUALITIES: readonly ClipSettings['qualityMode'][] = ['fast', 'balanced', 'hq'];
+    53→
+    54→const CAPTION_LABELS: Record<ExportOptions['captions'], string> = {
+    55→  none: 'None',
+    56→  srt: 'SRT file',
+    57→  burned: 'Burned-in',
+    58→  both: 'Both (SRT + burned)',
+    59→};
+    60→
+    61→const THEME_LABELS: Record<'dark' | 'light' | 'system', string> = {
+    62→  dark: 'Dark',
+    63→  light: 'Light',
+    64→  system: 'System',
+    65→};
+    66→
+    67→/** Slider setting row: label + live value badge + slider. */
+    68→function SliderRow(props: {
+    69→  id: string;
+    70→  label: string;
+    71→  value: number;
+    72→  suffix?: string;
+    73→  min: number;
+    74→  max: number;
+    75→  onValueChange: (v: number) => void;
+    76→}): React.ReactElement {
+    77→  const { id, label, value, suffix, min, max, onValueChange } = props;
+    78→  return (
+    79→    <div className="flex flex-col gap-2">
+    80→      <div className="flex items-center justify-between gap-3">
+    81→        <Label htmlFor={id}>{label}</Label>
+    82→        <Badge variant="secondary">
+    83→          {value}
+    84→          {suffix ?? ''}
+    85→        </Badge>
+    86→      </div>
+    87→      <Slider
+    88→        id={id}
+    89→        aria-label={label}
+    90→        min={min}
+    91→        max={max}
+    92→        step={1}
+    93→        value={[value]}
+    94→        onValueChange={(v) => onValueChange(v[0] ?? value)}
+    95→      />
+    96→    </div>
+    97→  );
+    98→}
+    99→
+   100→/** Bordered radio option with a 44px touch target. */
+   101→function RadioOption({ value, label }: { value: string; label: string }): React.ReactElement {
+   102→  return (
+   103→    <label className="flex min-h-11 cursor-pointer items-center gap-3 rounded-lg border border-border px-3 py-2 transition-colors has-[[data-state=checked]]:border-primary has-[[data-state=checked]]:bg-primary/5">
+   104→      <RadioGroupItem value={value} />
+   105→      <span className="text-sm">{label}</span>
+   106→    </label>
+   107→  );
+   108→}
+   109→
+   110→/** One anchored settings section card. */
+   111→function Section({ id, title, children }: { id: SectionId; title: string; children: React.ReactNode }): React.ReactElement {
+   112→  return (
+   113→    <Card id={id} className="scroll-mt-24 gap-0 rounded-xl border bg-card p-6">
+   114→      <h2 className="mb-4 text-base font-semibold">{title}</h2>
+   115→      {children}
+   116→    </Card>
+   117→  );
+   118→}
+   119→
+   120→/**
+   121→ * SettingsScreen: five self-persisting preference sections.
+   122→ */
+   123→export function SettingsScreen(): React.ReactElement {
+   124→  const theme = useAppStore((s) => s.theme);
+   125→  const reduceMotion = useAppStore((s) => s.reduceMotion);
+   126→  const setAppearance = useAppStore((s) => s.setAppearance);
+   127→  const clipSettings = useSettingsStore((s) => s.clipSettings);
+   128→  const exportDefaults = useSettingsStore((s) => s.exportDefaults);
+   129→  const engines = useSettingsStore((s) => s.engines);
+   130→  const updateClipSettings = useSettingsStore((s) => s.updateClipSettings);
+   131→  const updateExportDefaults = useSettingsStore((s) => s.updateExportDefaults);
+   132→  const updateEngines = useSettingsStore((s) => s.updateEngines);
+   133→  const updateAppearance = useSettingsStore((s) => s.updateAppearance);
+   134→  const capabilities = useCapabilitiesStore((s) => s.capabilities);
+   135→  const engineStatus = useCapabilitiesStore((s) => s.status);
+   136→  const models = useCapabilitiesStore((s) => s.models);
+   137→  const checking = useCapabilitiesStore((s) => s.checking);
+   138→  const refreshCapabilities = useCapabilitiesStore((s) => s.refresh);
+   139→  const checkEngines = useCapabilitiesStore((s) => s.check);
+   140→
+   141→  const [activeSection, setActiveSection] = React.useState<SectionId>('engines');
+   142→  const [sysInfo, setSysInfo] = React.useState<SystemInfo | null>(null);
+   143→  const [sysError, setSysError] = React.useState<string | null>(null);
+   144→  const [sysLoading, setSysLoading] = React.useState(true);
+   145→  const [ollamaUrlDraft, setOllamaUrlDraft] = React.useState(engines.ollamaUrl);
+   146→  const [whisperBinDraft, setWhisperBinDraft] = React.useState(engines.whisperBin);
+   147→  const [whisperModelDraft, setWhisperModelDraft] = React.useState(engines.whisperModel);
+   148→
+   149→  // Keep drafts in sync when the persisted values change externally.
+   150→  React.useEffect(() => {
+   151→    setOllamaUrlDraft(engines.ollamaUrl);
+   152→  }, [engines.ollamaUrl]);
+   153→  React.useEffect(() => {
+   154→    setWhisperBinDraft(engines.whisperBin);
+   155→  }, [engines.whisperBin]);
+   156→  React.useEffect(() => {
+   157→    setWhisperModelDraft(engines.whisperModel);
+   158→  }, [engines.whisperModel]);
+   159→
+   160→  // Scroll-spy for the sticky section nav.
+   161→  React.useEffect(() => {
+   162→    const observer = new IntersectionObserver(
+   163→      (entries) => {
+   164→        for (const entry of entries) {
+   165→          const found = SECTIONS.find((s) => s.id === entry.target.id);
+   166→          if (entry.isIntersecting && found) setActiveSection(found.id);
+   167→        }
+   168→      },
+   169→      { rootMargin: '-15% 0px -65% 0px', threshold: 0 },
+   170→    );
+   171→    for (const s of SECTIONS) {
+   172→      const el = document.getElementById(s.id);
+   173→      if (el) observer.observe(el);
+   174→    }
+   175→    return () => observer.disconnect();
+   176→  }, []);
+   177→
+   178→  const loadSysInfo = React.useCallback(async (): Promise<void> => {
+   179→    setSysLoading(true);
+   180→    setSysError(null);
+   181→    try {
+   182→      const info = await cuttikoApi.systemInfo();
+   183→      setSysInfo(info);
+   184→    } catch (e) {
+   185→      setSysError(e instanceof Error ? e.message : 'Failed to load system info.');
+   186→    } finally {
+   187→      setSysLoading(false);
+   188→    }
+   189→  }, []);
+   190→
+   191→  React.useEffect(() => {
+   192→    void loadSysInfo();
+   193→    void refreshCapabilities();
+   194→  }, [loadSysInfo, refreshCapabilities]);
+   195→
+   196→  const scrollToSection = (id: SectionId): void => {
+   197→    setActiveSection(id);
+   198→    const el = document.getElementById(id);
+   199→    if (el) el.scrollIntoView({ behavior: reduceMotion ? 'auto' : 'smooth', block: 'start' });
+   200→  };
+   201→
+   202→  const handleDeepCheck = async (): Promise<void> => {
+   203→    try {
+   204→      const st: EngineStatus = await checkEngines();
+   205→      if (st.ready) toast.success('All local engines ready');
+   206→      else if (st.demoMode) toast.info('Demo mode is on — the full flow runs without engines');
+   207→      else toast.error('Some local engines are unavailable — see details below');
+   208→    } catch (e) {
+   209→      toast.error(e instanceof Error ? e.message : 'Engine check failed');
+   210→    }
+   211→  };
+   212→
+   213→  /** Commit an engines patch, then re-probe engine status. */
+   214→  const commitEngines = async (patch: { ollamaUrl?: string; whisperBin?: string; whisperModel?: string }): Promise<void> => {
+   215→    await updateEngines(patch);
+   216→    void refreshCapabilities();
+   217→  };
+   218→
+   219→  const handleCopyDiagnostics = async (): Promise<void> => {
+   220→    if (!sysInfo) return;
+   221→    const payload = JSON.stringify({ system: sysInfo, engines: engineStatus }, null, 2);
+   222→    try {
+   223→      await navigator.clipboard.writeText(payload);
+   224→      toast.success('Diagnostics copied to clipboard');
+   225→    } catch {
+   226→      toast.error('Could not access the clipboard');
+   227→    }
+   228→  };
+   229→
+   230→  const lastChecked = React.useMemo(() => {
+   231→    if (!engineStatus?.checkedAt) return null;
+   232→    const d = new Date(engineStatus.checkedAt);
+   233→    return Number.isNaN(d.getTime()) ? null : d.toLocaleTimeString();
+   234→  }, [engineStatus]);
+   235→
+   236→  const diagRows: ReadonlyArray<readonly [string, string]> = sysInfo
+   237→    ? [
+   238→        ['App version', sysInfo.appVersion || '—'],
+   239→        ['ffmpeg version', sysInfo.ffmpegVersion || 'not installed'],
+   240→        ['ffprobe version', sysInfo.ffprobeVersion || 'not installed'],
+   241→        ['Node.js', sysInfo.nodeVersion || '—'],
+   242→        ['RAM', bytesHuman(sysInfo.ram)],
+   243→        ['Disk free', bytesHuman(sysInfo.diskFree)],
+   244→        ['yt-dlp', sysInfo.ytdlpPath || 'not installed'],
+   245→        ['whisper.cpp binary', sysInfo.whisperBin || 'not found'],
+   246→        ['whisper model', sysInfo.whisperModel || 'not found'],
+   247→        ['Ollama', sysInfo.ollamaVersion ? `running (v${sysInfo.ollamaVersion})` : 'not reachable'],
+   248→      ]
+   249→    : [];
+   250→
+   251→  return (
+   252→    <motion.div
+   253→      variants={pageEnter}
+   254→      initial="initial"
+   255→      animate="animate"
+   256→      exit="exit"
+   257→      className="mx-auto max-w-5xl"
+   258→    >
+   259→      <h1 className="mb-6 text-2xl font-semibold tracking-tight">Settings</h1>
+   260→
+   261→      <div className="grid gap-6 lg:grid-cols-[240px_1fr]">
+   262→        <nav aria-label="Settings sections" className="sticky top-20 hidden flex-col gap-1 lg:flex">
+   263→          {SECTIONS.map((s) => (
+   264→            <button
+   265→              key={s.id}
+   266→              type="button"
+   267→              onClick={() => scrollToSection(s.id)}
+   268→              aria-current={activeSection === s.id ? 'true' : undefined}
+   269→              className={cn(
+   270→                'flex min-h-11 items-center rounded-lg px-3 py-2 text-left text-sm transition-colors',
+   271→                activeSection === s.id
+   272→                  ? 'bg-accent text-accent-foreground'
+   273→                  : 'text-muted-foreground hover:bg-accent/50 hover:text-foreground',
+   274→              )}
+   275→            >
+   276→              {s.label}
+   277→            </button>
+   278→          ))}
+   279→        </nav>
+   280→
+   281→        <div className="flex min-w-0 flex-col gap-6">
+   282→          {/* ── Engines ─────────────────────────────────────────────── */}
+   283→          <Section id="engines" title="Engines">
+   284→            <p className="mb-4 text-sm text-muted-foreground">
+   285→              Everything runs locally on this machine: whisper.cpp transcribes speech, a local Ollama
+   286→              server picks the highlights, and ffmpeg does the cutting. Nothing leaves your computer.
+   287→            </p>
+   288→            <div className="grid gap-4 sm:grid-cols-3">
+   289→              {capabilities.map((c) => (
+   290→                <EngineCard key={c.provider} capability={c} />
+   291→              ))}
+   292→              {capabilities.length === 0 && (
+   293→                <p className="text-sm text-muted-foreground sm:col-span-3">Loading engine capabilities…</p>
+   294→              )}
+   295→            </div>
+   296→            <div className="mt-4 flex flex-wrap items-center gap-3">
+   297→              <Button onClick={() => void handleDeepCheck()} disabled={checking} aria-label="Run deep engine check">
+   298→                {checking ? (
+   299→                  <Loader2 className="h-4 w-4 animate-spin" aria-hidden />
+   300→                ) : (
+   301→                  <RefreshCw className="h-4 w-4" aria-hidden />
+   302→                )}
+   303→                Run deep check
+   304→              </Button>
+   305→              <span className="text-xs text-muted-foreground">
+   306→                {lastChecked ? `Last checked ${lastChecked}` : 'Not checked yet'}
+   307→              </span>
+   308→            </div>
+   309→
+   310→            {/* ── Local engine configuration ── */}
+   311→            <div className="mt-6 rounded-lg border border-border/70 p-4">
+   312→              <h3 className="mb-1 text-sm font-semibold">Local engine configuration</h3>
+   313→              <p className="mb-4 text-xs text-muted-foreground">
+   314→                Defaults work out of the box when Ollama runs on port 11434 and whisper-cli is on your PATH.
+   315→              </p>
+   316→
+   317→              <div className="flex flex-col gap-4">
+   318→                {/* Ollama URL */}
+   319→                <div className="flex flex-col gap-1.5">
+   320→                  <Label htmlFor="engines-ollama-url">Ollama server URL</Label>
+   321→                  <div className="flex gap-2">
+   322→                    <Input
+   323→                      id="engines-ollama-url"
+   324→                      value={ollamaUrlDraft}
+   325→                      onChange={(e) => setOllamaUrlDraft(e.target.value)}
+   326→                      onBlur={() => {
+   327→                        if (ollamaUrlDraft.trim() !== engines.ollamaUrl) {
+   328→                          void commitEngines({ ollamaUrl: ollamaUrlDraft.trim() });
+   329→                        }
+   330→                      }}
+   331→                      onKeyDown={(e) => {
+   332→                        if (e.key === 'Enter') (e.target as HTMLInputElement).blur();
+   333→                      }}
+   334→                      placeholder="http://127.0.0.1:11434"
+   335→                      className="font-mono text-xs"
+   336→                      spellCheck={false}
+   337→                    />
+   338→                    <Button
+   339→                      variant="outline"
+   340→                      size="icon"
+   341→                      aria-label="Re-check Ollama models"
+   342→                      onClick={() => void refreshCapabilities()}
+   343→                    >
+   344→                      <RefreshCw className={cn('h-4 w-4', checking && 'animate-spin')} aria-hidden />
+   345→                    </Button>
+   346→                  </div>
+   347→                  <p className="text-xs text-muted-foreground">
+   348→                    Start Ollama with <code className="rounded bg-muted px-1 py-0.5">ollama serve</code>, then pull a model: <code className="rounded bg-muted px-1 py-0.5">ollama pull llama3.2</code>
+   349→                  </p>
+   350→                </div>
+   351→
+   352→                {/* Ollama model */}
+   353→                <div className="flex flex-col gap-1.5">
+   354→                  <Label htmlFor="engines-ollama-model">Analysis model</Label>
+   355→                  <Select
+   356→                    value={engines.ollamaModel === '' ? 'auto' : engines.ollamaModel}
+   357→                    onValueChange={(v) => {
+   358→                      void updateEngines({ ollamaModel: v === 'auto' ? '' : v }).then(() => refreshCapabilities());
+   359→                    }}
+   360→                    disabled={!(models?.ollama.models.length ?? 0)}
+   361→                  >
+   362→                    <SelectTrigger id="engines-ollama-model" aria-label="Ollama analysis model" className="w-full">
+   363→                      <SelectValue placeholder={models?.ollama.models.length ? 'Pick a model' : 'No models found'} />
+   364→                    </SelectTrigger>
+   365→                    <SelectContent className="max-h-64 overflow-y-auto">
+   366→                      <SelectItem value="auto">Auto (first installed)</SelectItem>
+   367→                      {(models?.ollama.models ?? []).map((m) => (
+   368→                        <SelectItem key={m.name} value={m.name}>
+   369→                          {m.name}
+   370→                          {m.sizeBytes > 0 ? ` · ${bytesHuman(m.sizeBytes)}` : ''}
+   371→                        </SelectItem>
+   372→                      ))}
+   373→                    </SelectContent>
+   374→                  </Select>
+   375→                  {models?.ollama.error ? (
+   376→                    <p className="text-xs text-destructive">Ollama: {models.ollama.error}</p>
+   377→                  ) : null}
+   378→                </div>
+   379→
+   380→                {/* Whisper binary */}
+   381→                <div className="flex flex-col gap-1.5">
+   382→                  <Label htmlFor="engines-whisper-bin">whisper.cpp binary path</Label>
+   383→                  <Input
+   384→                    id="engines-whisper-bin"
+   385→                    value={whisperBinDraft}
+   386→                    onChange={(e) => setWhisperBinDraft(e.target.value)}
+   387→                    onBlur={() => {
+   388→                      if (whisperBinDraft.trim() !== engines.whisperBin) {
+   389→                        void commitEngines({ whisperBin: whisperBinDraft.trim() });
+   390→                      }
+   391→                    }}
+   392→                    onKeyDown={(e) => {
+   393→                      if (e.key === 'Enter') (e.target as HTMLInputElement).blur();
+   394→                    }}
+   395→                    placeholder="Auto-detect (whisper-cli on PATH)"
+   396→                    className="font-mono text-xs"
+   397→                    spellCheck={false}
+   398→                  />
+   399→                  {models?.whisper.bin ? (
+   400→                    <p className="text-xs text-emerald-600 dark:text-emerald-400">Detected: {models.whisper.bin}</p>
+   401→                  ) : null}
+   402→                </div>
+   403→
+   404→                {/* Whisper model */}
+   405→                <div className="flex flex-col gap-1.5">
+   406→                  <Label htmlFor="engines-whisper-model">Whisper ggml model path</Label>
+   407→                  <Input
+   408→                    id="engines-whisper-model"
+   409→                    value={whisperModelDraft}
+   410→                    onChange={(e) => setWhisperModelDraft(e.target.value)}
+   411→                    onBlur={() => {
+   412→                      if (whisperModelDraft.trim() !== engines.whisperModel) {
+   413→                        void commitEngines({ whisperModel: whisperModelDraft.trim() });
+   414→                      }
+   415→                    }}
+   416→                    onKeyDown={(e) => {
+   417→                      if (e.key === 'Enter') (e.target as HTMLInputElement).blur();
+   418→                    }}
+   419→                    placeholder="Auto-detect (.cuttiko/models/*.bin)"
+   420→                    className="font-mono text-xs"
+   421→                    spellCheck={false}
+   422→                  />
+   423→                  {models?.whisper.models.length ? (
+   424→                    <p className="text-xs text-muted-foreground">
+   425→                      Found in .cuttiko/models: {models.whisper.models.map((m) => m.split('/').pop()).join(', ')}
+   426→                    </p>
+   427→                  ) : (
+   428→                    <p className="text-xs text-muted-foreground">
+   429→                      Download a model (e.g. ggml-base.bin) from the whisper.cpp releases into <code className="rounded bg-muted px-1 py-0.5">.cuttiko/models/</code>
+   430→                    </p>
+   431→                  )}
+   432→                </div>
+   433→
+   434→                {/* Demo mode */}
+   435→                <div className="flex items-center justify-between gap-4 rounded-lg border border-border p-3">
+   436→                  <div className="min-w-0">
+   437→                    <Label htmlFor="engines-demo-mode">Demo mode</Label>
+   438→                    <p className="text-xs text-muted-foreground">
+   439→                      Run the full pipeline with generated sample content — no Ollama or whisper needed. Useful to preview the app.
+   440→                    </p>
+   441→                  </div>
+   442→                  <Switch
+   443→                    id="engines-demo-mode"
+   444→                    checked={engines.demoMode}
+   445→                    aria-label="Demo mode"
+   446→                    onCheckedChange={(v) => {
+   447→                      void updateEngines({ demoMode: v }).then(() => refreshCapabilities());
+   448→                      if (v) toast.info('Demo mode on — jobs will use generated sample data');
+   449→                    }}
+   450→                  />
+   451→                </div>
+   452→              </div>
+   453→            </div>
+   454→          </Section>
+   455→
+   456→          {/* ── Default clip settings ───────────────────────────────── */}
+   457→          <Section id="clips" title="Default clip settings">
+   458→            <div className="flex flex-col gap-6">
+   459→              <SliderRow
+   460→                id="settings-max-clips"
+   461→                label="Max clips"
+   462→                value={clipSettings.maxClips}
+   463→                min={1}
+   464→                max={20}
+   465→                onValueChange={(v) => void updateClipSettings({ maxClips: v })}
+   466→              />
+   467→              <SliderRow
+   468→                id="settings-min-duration"
+   469→                label="Min clip length (seconds)"
+   470→                value={clipSettings.minDuration}
+   471→                suffix="s"
+   472→                min={5}
+   473→                max={120}
+   474→                onValueChange={(v) => void updateClipSettings({ minDuration: v })}
+   475→              />
+   476→              <SliderRow
+   477→                id="settings-max-duration"
+   478→                label="Max clip length (seconds)"
+   479→                value={clipSettings.maxDuration}
+   480→                suffix="s"
+   481→                min={clipSettings.minDuration + 5}
+   482→                max={300}
+   483→                onValueChange={(v) => void updateClipSettings({ maxDuration: v })}
+   484→              />
+   485→              <div className="flex flex-col gap-2">
+   486→                <Label id="settings-quality-label">Quality tier</Label>
+   487→                <RadioGroup
+   488→                  aria-labelledby="settings-quality-label"
+   489→                  value={clipSettings.qualityMode}
+   490→                  onValueChange={(v) => {
+   491→                    const next = QUALITIES.find((q) => q === v);
+   492→                    if (next) void updateClipSettings({ qualityMode: next });
+   493→                  }}
+   494→                  className="grid grid-cols-1 gap-3 sm:grid-cols-3"
+   495→                >
+   496→                  {QUALITIES.map((q) => (
+   497→                    <RadioOption key={q} value={q} label={QUALITY_LABELS[q]} />
+   498→                  ))}
+   499→                </RadioGroup>
+   500→              </div>
+   501→            </div>
+   502→          </Section>
+   503→
+   504→          {/* ── Export defaults ─────────────────────────────────────── */}
+   505→          <Section id="export" title="Export defaults">
+   506→            <div className="flex flex-col gap-6">
+   507→              <div className="flex flex-col gap-2">
+   508→                <Label id="settings-aspect-label">Aspect</Label>
+   509→                <RadioGroup
+   510→                  aria-labelledby="settings-aspect-label"
+   511→                  value={exportDefaults.aspect}
+   512→                  onValueChange={(v) => {
+   513→                    const next = ASPECTS.find((a) => a === v);
+   514→                    if (next) void updateExportDefaults({ aspect: next });
+   515→                  }}
+   516→                  className="grid grid-cols-1 gap-3 sm:grid-cols-2"
+   517→                >
+   518→                  {ASPECTS.map((a) => (
+   519→                    <RadioOption
+   520→                      key={a}
+   521→                      value={a}
+   522→                      label={a === 'original' ? 'Original (fast)' : '9:16 vertical (re-encode)'}
+   523→                    />
+   524→                  ))}
+   525→                </RadioGroup>
+   526→              </div>
+   527→
+   528→              <div className="flex flex-col gap-2">
+   529→                <Label id="settings-captions-label">Captions</Label>
+   530→                <RadioGroup
+   531→                  aria-labelledby="settings-captions-label"
+   532→                  value={exportDefaults.captions}
+   533→                  onValueChange={(v) => {
+   534→                    const next = CAPTION_MODES.find((c) => c === v);
+   535→                    if (next) void updateExportDefaults({ captions: next });
+   536→                  }}
+   537→                  className="grid grid-cols-1 gap-3 sm:grid-cols-2"
+   538→                >
+   539→                  {CAPTION_MODES.map((c) => (
+   540→                    <RadioOption key={c} value={c} label={CAPTION_LABELS[c]} />
+   541→                  ))}
+   542→                </RadioGroup>
+   543→              </div>
+   544→
+   545→              <div className="flex flex-col gap-2">
+   546→                <Label htmlFor="settings-max-height">Quality</Label>
+   547→                <Select
+   548→                  value={String(exportDefaults.maxHeight)}
+   549→                  onValueChange={(v) => {
+   550→                    const next = HEIGHTS.find((h) => String(h) === v);
+   551→                    if (next) void updateExportDefaults({ maxHeight: next });
+   552→                  }}
+   553→                >
+   554→                  <SelectTrigger id="settings-max-height" aria-label="Maximum resolution" className="w-full">
+   555→                    <SelectValue />
+   556→                  </SelectTrigger>
+   557→                  <SelectContent>
+   558→                    {HEIGHTS.map((h) => (
+   559→                      <SelectItem key={h} value={String(h)}>
+   560→                        {h}p
+   561→                      </SelectItem>
+   562→                    ))}
+   563→                  </SelectContent>
+   564→                </Select>
+   565→              </div>
+   566→
+   567→              <div className="flex flex-col gap-1.5">
+   568→                <Label htmlFor="settings-output-dir">Output folder (local)</Label>
+   569→                <Input
+   570→                  id="settings-output-dir"
+   571→                  value={exportDefaults.outputDir}
+   572→                  readOnly
+   573→                  className="font-mono text-xs"
+   574→                  aria-readonly="true"
+   575→                />
+   576→                <p className="text-xs text-muted-foreground">
+   577→                  Exports are rendered into this folder on your machine and downloaded through the browser.
+   578→                </p>
+   579→              </div>
+   580→            </div>
+   581→          </Section>
+   582→
+   583→          {/* ── Appearance ──────────────────────────────────────────── */}
+   584→          <Section id="appearance" title="Appearance">
+   585→            <div className="flex flex-col gap-6">
+   586→              <div className="flex flex-col gap-2">
+   587→                <Label id="settings-theme-label">Theme</Label>
+   588→                <RadioGroup
+   589→                  aria-labelledby="settings-theme-label"
+   590→                  value={theme}
+   591→                  onValueChange={(v) => {
+   592→                    const next = THEMES.find((t) => t === v);
+   593→                    if (!next) return;
+   594→                    setAppearance({ theme: next });
+   595→                    void updateAppearance({ theme: next });
+   596→                  }}
+   597→                  className="grid grid-cols-1 gap-3 sm:grid-cols-3"
+   598→                >
+   599→                  {THEMES.map((t) => (
+   600→                    <RadioOption key={t} value={t} label={THEME_LABELS[t]} />
+   601→                  ))}
+   602→                </RadioGroup>
+   603→              </div>
+   604→
+   605→              <div className="flex items-center justify-between gap-4 rounded-lg border border-border p-4">
+   606→                <div className="min-w-0">
+   607→                  <Label htmlFor="settings-reduce-motion">Reduce motion</Label>
+   608→                  <p className="text-xs text-muted-foreground">Skip lifts, bursts and smooth scrolling.</p>
+   609→                </div>
+   610→                <Switch
+   611→                  id="settings-reduce-motion"
+   612→                  checked={reduceMotion}
+   613→                  aria-label="Reduce motion"
+   614→                  onCheckedChange={(v) => {
+   615→                    setAppearance({ reduceMotion: v });
+   616→                    void updateAppearance({ reduceMotion: v });
+   617→                  }}
+   618→                />
+   619→              </div>
+   620→            </div>
+   621→          </Section>
+   622→
+   623→          {/* ── Diagnostics ─────────────────────────────────────────── */}
+   624→          <Section id="diagnostics" title="Diagnostics">
+   625→            {sysLoading && (
+   626→              <div className="flex flex-col gap-3" role="status" aria-label="Loading system info">
+   627→                {Array.from({ length: 5 }, (_, i) => (
+   628→                  <Skeleton key={i} className="h-5 w-full" />
+   629→                ))}
+   630→              </div>
+   631→            )}
+   632→
+   633→            {!sysLoading && sysError && (
+   634→              <p className="text-sm text-destructive" role="alert">
+   635→                {sysError}
+   636→              </p>
+   637→            )}
+   638→
+   639→            {!sysLoading && !sysError && sysInfo && (
+   640→              <>
+   641→                <dl className="divide-y divide-border rounded-lg border border-border">
+   642→                  {diagRows.map(([label, value]) => (
+   643→                    <div key={label} className="flex items-center justify-between gap-4 px-4 py-2.5">
+   644→                      <dt className="text-sm text-muted-foreground">{label}</dt>
+   645→                      <dd className="min-w-0 truncate text-right text-sm font-medium">{value}</dd>
+   646→                    </div>
+   647→                  ))}
+   648→                </dl>
+   649→                <p className="mt-4 text-xs text-muted-foreground">Cuttiko v{sysInfo.appVersion}</p>
+   650→              </>
+   651→            )}
+   652→
+   653→            <div className="mt-4 flex flex-wrap items-center gap-3">
+   654→              <Button
+   655→                variant="outline"
+   656→                onClick={() => void handleCopyDiagnostics()}
+   657→                disabled={!sysInfo}
+   658→                aria-label="Copy diagnostics"
+   659→              >
+   660→                <Copy className="h-4 w-4" aria-hidden /> Copy diagnostics
+   661→              </Button>
+   662→              <Button
+   663→                variant="secondary"
+   664→                onClick={() => void loadSysInfo()}
+   665→                disabled={sysLoading}
+   666→                aria-label="Refresh diagnostics"
+   667→              >
+   668→                <RefreshCw className={cn('h-4 w-4', sysLoading && 'animate-spin')} aria-hidden /> Refresh
+   669→              </Button>
+   670→            </div>
+   671→          </Section>
+   672→        </div>
+   673→      </div>
+   674→    </motion.div>
+   675→  );
+   676→}
+   677→

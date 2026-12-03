@@ -1,0 +1,76 @@
+# electron-builder configuration for Cuttiko desktop builds.
+#
+# Windows: NSIS installer + portable .exe (x64)
+# Linux:   AppImage + Ubuntu .deb (x64)
+# Web:     the Next.js standalone server is zipped separately in CI
+#
+# The Next.js standalone output (.next/standalone) is shipped as an
+# extraResource (NOT inside the asar) because it is spawned as a Node
+# child process and contains native modules (Prisma engines).
+
+appId: app.cuttiko.desktop
+productName: Cuttiko
+copyright: Copyright © 2025 Cuttiko
+
+directories:
+  buildResources: build
+  output: release
+
+files:
+  - electron/**/*
+  - build/icon.png
+  - "!node_modules/**"
+  - "!**/.DS_Store"
+
+extraResources:
+  - from: .next/standalone
+    to: standalone
+    filter:
+      - "**/*"
+
+asar: true
+
+# Do not attempt to rebuild native deps against Electron's ABI - the
+# standalone bundle ships prebuilt Prisma engines for the current OS.
+npmRebuild: false
+nodeGypRebuild: false
+buildDependenciesFromSource: false
+
+win:
+  icon: build/icon.png
+  target:
+    - target: nsis
+      arch: [x64]
+    - target: portable
+      arch: [x64]
+
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: Cuttiko
+  artifactName: Cuttiko-Setup-${version}.${ext}
+
+portable:
+  artifactName: Cuttiko-Portable-${version}.${ext}
+
+linux:
+  icon: build/icon.png
+  category: Video
+  maintainer: Cuttiko
+  desktop:
+    StartupWMClass: Cuttiko
+    Categories: AudioVideo;Video;
+  target:
+    - target: AppImage
+      arch: [x64]
+    - target: deb
+      arch: [x64]
+
+appImage:
+  artifactName: Cuttiko-${version}-${arch}.${ext}
+
+deb:
+  artifactName: cuttiko_${version}_amd64.${ext}

@@ -1,0 +1,113 @@
+name: Build & Release
+
+# Build Windows + Linux (Ubuntu) + web exports on every push and publish
+# a GitHub Release automatically.
+#
+#   - Regular branch pushes -> prerelease tagged `v<version>-build.<run number>`
+#   - Pushing a `v*` tag (e.g. v1.0.0) -> stable release marked as latest
+#
+# Artifacts: NSIS installer + portable .exe (Windows), AppImage + .deb
+# (Linux/Ubuntu), and a zip of the standalone web server build.
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  workflow_dispatch:
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+env:
+  NEXT_TELEMETRY_DISABLED: 1
+
+jobs:
+  build:
+    name: Package (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Lint (Ubuntu only)
+        if: matrix.os == 'ubuntu-latest'
+        run: npm run lint
+
+      - name: Build Next.js standalone bundle
+        run: npm run build
+
+      - name: Package Windows (NSIS installer + portable .exe)
+        if: matrix.os == 'windows-latest'
+        run: npx electron-builder --win
+
+      - name: Package Linux (AppImage + Ubuntu .deb)
+        if: matrix.os == 'ubuntu-latest'
+        run: npx electron-builder --linux
+
+      - name: Export web build (standalone server zip)
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
+        run: |
+          mkdir -p release
+          (cd .next/standalone && zip -qry ../cuttiko-web.zip .)
+          mv .next/cuttiko-web.zip release/
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: cuttiko-${{ matrix.os }}
+          path: |
+            release/*.exe
+            release/*.AppImage
+            release/*.deb
+            release/*.zip
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    if: ${{ always() && needs.build.result == 'success' }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: cuttiko-*
+          merge-multiple: true
+          path: dist
+
+      - name: Resolve version
+        run: echo "VERSION=$(node -p "require('./package.json').version")" >> "$GITHUB_ENV"
+
+      - name: Create release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('v{0}-build.{1}', env.VERSION, github.run_number) }}
+          name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('Cuttiko v{0} - build {1}', env.VERSION, github.run_number) }}
+          files: dist/*
+          draft: false
+          prerelease: ${{ !startsWith(github.ref, 'refs/tags/') }}
+          make_latest: ${{ startsWith(github.ref, 'refs/tags/') && 'true' || 'false' }}
+          generate_release_notes: true

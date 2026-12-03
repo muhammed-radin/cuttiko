@@ -1,0 +1,1693 @@
+# Cuttiko — Full Build Prompt for AI Coding Agent
+
+You are the sole implementation agent for **Cuttiko**, a local-first Electron + React desktop app that turns YouTube videos or local video files into short AI-selected clips. Read this entire document before writing a single line of code. Then build in the phases at the end. Maintain `worklog.md` continuously (format specified in §16). Quality is non-negotiable (see §1).
+
+---
+
+## 0. Mission
+
+Cuttiko downloads (or loads) a video, transcribes it with whisper.cpp, asks a local LLM running on Ollama to identify highlight moments, cuts those moments with FFmpeg, and lets the user preview + export them with optional captions and vertical reformat.
+
+**Two sources** must work identically: a YouTube URL (via yt-dlp) and a local video file. Both converge into the same clipping pipeline.
+
+**Everything runs on the user's machine.** No cloud calls except downloading models/yt-dlp/ollama binaries and pulling from YouTube.
+
+---
+
+## 1. Non-Negotiable Rules
+
+1. **TypeScript everywhere** (renderer, main, preload, workers). No `any` unless annotated with a comment explaining why. `strict: true`, `noImplicitAny: true`, `exactOptionalPropertyTypes: true`.
+2. **Every file has a module-level docstring** describing its responsibility and its exports.
+3. **Every exported function has a TSDoc block** with `@param`, `@returns`, `@throws`.
+4. **No placeholder implementations.** No `// TODO`. If a feature is out of scope for the current phase, do not stub it — do not write it at all.
+5. **Every IPC channel is typed** in `shared/ipc.ts` and validated in main before being used.
+6. **Renderer never touches `fs`, `child_process`, or the network directly.** Everything goes through the preload bridge.
+7. **Every user-visible error has a code** from the central error table (§15) and a friendly message.
+8. **Worklog discipline (§16):** append to `worklog.md` after every meaningful task. The user will read the worklog to review your work — it is the contract between you and the human reviewer.
+9. **No new dependencies** beyond §2 without logging a `Decision:` entry in the worklog.
+10. **Commit-free build.** Do not run `git commit`, `git push`, or initialize a repo. The human handles VCS.
+11. **Prefer `spawn` over `exec`.** All external binaries (`yt-dlp`, `ffmpeg`, `whisper`, `ollama`) are invoked via `child_process.spawn(binary, argsArray)`. Never interpolate user input into a shell string.
+12. **Kill everything on quit.** Every spawned process is tracked and killed in `app.on('before-quit')`.
+
+---
+
+## 2. Tech Stack (pinned)
+
+**Runtime**
+- Electron `^32.0.0`
+- Node.js `20.x` (Electron's bundled)
+- `electron-store` `^10.0.0`
+- `electron-log` `^5.2.0`
+- `electron-updater` `^6.3.0`
+- `systeminformation` `^5.23.0`
+
+**Build**
+- `electron-builder` `^25.1.0`
+- `vite` `^5.4.0`
+- `electron-vite` `^2.3.0`
+- `typescript` `^5.6.0`
+
+**Renderer**
+- `react` `^18.3.0`, `react-dom` `^18.3.0`
+- `react-router-dom` `^6.26.0` (HashRouter)
+- `zustand` `^5.0.0`
+- `tailwindcss` `^3.4.0` + `tailwindcss-animate`
+- `shadcn/ui` (latest generator) — primitives per §11
+- `animate-ui` (via `@animate-ui/...` packages OR the shadcn-style copy-paste registry — see §12)
+- `framer-motion` `^11.11.0` (peer of animate-ui)
+- `lucide-react` `^0.451.0`
+- `sonner` `^1.5.0`
+- `next-themes` `^0.3.0`
+- `clsx`, `tailwind-merge`, `class-variance-authority`
+
+**Testing**
+- `vitest` `^2.1.0`, `@testing-library/react`, `@testing-library/node`
+
+**Binaries bundled via `asarUnpack`**
+- `yt-dlp` (per-platform: `yt-dlp.exe`, `yt-dlp_macos`, `yt-dlp_linux`)
+- `ffmpeg` + `ffprobe` (per-platform static builds)
+- `whisper.cpp` binaries (per backend — see §6.9):
+  - `whisper-cpu` (all platforms)
+  - `whisper-vulkan` (Win/Linux)
+  - `whisper-metal` (macOS arm64)
+
+**Not bundled (downloaded on first run)**
+- whisper ggml model files
+- Ollama (optional bundled mode — see §6.10)
+- Ollama models (`qwen2.5:3b` etc.)
+
+---
+
+## 3. Architecture Overview
+
+```
+┌─────────────────────────────────────────────────────────┐
+│  Renderer (React + Shadcn + animate-ui + Zustand)       │
+│    ├─ Screens: Onboarding / Home / Processing / Results │
+│    │           / Settings                               │
+│    └─ Talks to main ONLY through window.cuttiko.*       │
+└──────────────────────────┬──────────────────────────────┘
+                           │  contextBridge (typed)
+┌──────────────────────────┴──────────────────────────────┐
+│  Preload (preload.ts)                                   │
+│    └─ Exposes window.cuttiko (see §6.2)                 │
+└──────────────────────────┬──────────────────────────────┘
+                           │  ipcMain.handle / webContents.send
+┌──────────────────────────┴──────────────────────────────┐
+│  Main Process                                           │
+│    ├─ main.ts               (app lifecycle, windows)    │
+│    ├─ ipc/register.ts       (all ipcMain.handle wiring) │
+│    ├─ services/*            (pure domain logic)         │
+│    ├─ workers/transcribe.worker.ts (worker_threads)     │
+│    └─ protocol.ts           (cuttiko:// custom proto)   │
+└─────────────────────────────────────────────────────────┘
+```
+
+**Data flow — "Clip it":**
+
+```
+Renderer                 Main                        External
+────────                 ────                        ────────
+invoke('clip:start') ──▶ jobManager.startJob()
+                         ├─ source.resolve()   ───▶ yt-dlp --dump-json (if YT)
+                         ├─ emit progress
+                         ├─ ytdlp.download()   ───▶ yt-dlp
+                         ├─ ffmpeg.extractAudio ▶ ffmpeg
+                         ├─ whisper.transcribe ▶ whisper binary
+                         │      (in Worker thread)
+                         ├─ ollama.analyze()   ───▶ localhost:11434
+                         ├─ ffmpeg.cutClips()  ───▶ ffmpeg
+                         └─ emit 'clip:complete'
+◀── events ──────────── (progress / complete / error)
+```
+
+---
+
+## 4. Repository Structure
+
+```
+cuttiko/
+├─ package.json
+├─ tsconfig.json                 (base, extends to main/renderer)
+├─ tsconfig.node.json
+├─ tsconfig.web.json
+├─ electron.vite.config.ts
+├─ electron-builder.yml
+├─ PROMPT.md                     (this file)
+├─ worklog.md                    (agent-maintained — §16)
+├─ README.md
+├─ resources/
+│  ├─ binaries/
+│  │  ├─ win32-x64/  { yt-dlp.exe, ffmpeg.exe, ffprobe.exe, whisper-cpu.exe, whisper-vulkan.exe }
+│  │  ├─ darwin-arm64/ { yt-dlp_macos, ffmpeg, ffprobe, whisper-cpu, whisper-metal }
+│  │  ├─ darwin-x64/   { ... }
+│  │  └─ linux-x64/    { yt-dlp_linux, ffmpeg, ffprobe, whisper-cpu, whisper-vulkan }
+│  └─ icon.png
+├─ src/
+│  ├─ shared/                    (imported by main + renderer)
+│  │  ├─ types.ts                (domain types — §5)
+│  │  ├─ ipc.ts                  (channel names + payload types — §7)
+│  │  ├─ errors.ts               (error codes + messages — §15)
+│  │  ├─ presets.ts              (clip presets, model sizes, defaults)
+│  │  └─ constants.ts            (paths, timeouts, version strings)
+│  ├─ main/
+│  │  ├─ main.ts
+│  │  ├─ preload.ts
+│  │  ├─ protocol.ts
+│  │  ├─ ipc/
+│  │  │  ├─ register.ts
+│  │  │  ├─ clip.ts
+│  │  │  ├─ models.ts
+│  │  │  ├─ ollama.ts
+│  │  │  ├─ source.ts
+│  │  │  ├─ settings.ts
+│  │  │  ├─ export.ts
+│  │  │  └─ system.ts
+│  │  ├─ services/
+│  │  │  ├─ logger.ts
+│  │  │  ├─ store.ts
+│  │  │  ├─ source.ts
+│  │  │  ├─ ytdlp.ts
+│  │  │  ├─ ffmpeg.ts
+│  │  │  ├─ whisper.ts
+│  │  │  ├─ ollama.ts
+│  │  │  ├─ models.ts
+│  │  │  ├─ jobManager.ts
+│  │  │  ├─ gpu.ts
+│  │  │  └─ bins.ts              (resolve binary paths, asarUnpack-aware)
+│  │  └─ workers/
+│  │     └─ transcribe.worker.ts
+│  └─ renderer/
+│     ├─ index.html
+│     ├─ main.tsx
+│     ├─ App.tsx
+│     ├─ router.tsx
+│     ├─ globals.css
+│     ├─ layout/
+│     │  ├─ AppShell.tsx
+│     │  ├─ Sidebar.tsx
+│     │  ├─ TitleBar.tsx
+│     │  └─ StatusPill.tsx
+│     ├─ screens/
+│     │  ├─ Onboarding/
+│     │  │  ├─ OnboardingScreen.tsx
+│     │  │  └─ steps/{ Welcome, Detect, Download, Ready }.tsx
+│     │  ├─ Home/
+│     │  │  ├─ HomeScreen.tsx
+│     │  │  ├─ SourceTabs.tsx
+│     │  │  ├─ UrlInput.tsx
+│     │  │  ├─ DropZone.tsx
+│     │  │  ├─ VideoCard.tsx
+│     │  │  └─ ClipSettingsPanel.tsx
+│     │  ├─ Processing/
+│     │  │  ├─ ProcessingScreen.tsx
+│     │  │  ├─ PhaseStepper.tsx
+│     │  │  └─ LiveLog.tsx
+│     │  ├─ Results/
+│     │  │  ├─ ResultsScreen.tsx
+│     │  │  ├─ ClipGrid.tsx
+│     │  │  ├─ ClipCard.tsx
+│     │  │  ├─ ClipPreview.tsx
+│     │  │  └─ TrimSheet.tsx
+│     │  └─ Settings/
+│     │     ├─ SettingsScreen.tsx
+│     │     └─ sections/{ Models, Ollama, Compute, Export, Appearance, Diagnostics }.tsx
+│     ├─ components/
+│     │  ├─ ui/                 (shadcn primitives, generated)
+│     │  ├─ animate/            (animate-ui wrappers — §12)
+│     │  ├─ ExportDialog.tsx
+│     │  ├─ ModelCard.tsx
+│     │  ├─ ModelDownloader.tsx
+│     │  └─ ConfirmDialog.tsx
+│     ├─ stores/
+│     │  ├─ app.ts
+│     │  ├─ job.ts
+│     │  ├─ settings.ts
+│     │  ├─ models.ts
+│     │  └─ ollama.ts
+│     ├─ hooks/
+│     │  ├─ useJob.ts
+│     │  ├─ useModels.ts
+│     │  ├─ useOllama.ts
+│     │  ├─ useSource.ts
+│     │  └─ useSettings.ts
+│     └─ lib/
+│        ├─ ipc.ts              (thin wrappers around window.cuttiko.*)
+│        ├─ motion.ts           (shared variants — §12)
+│        ├─ format.ts
+│        └─ utils.ts            (cn helper, misc)
+```
+
+---
+
+## 5. Domain Types (`src/shared/types.ts`)
+
+Every property documented via TSDoc. These types are the single source of truth — main and renderer both import them.
+
+```ts
+/** Where the video came from. */
+export type Source =
+  | { type: 'youtube'; url: string }
+  | { type: 'local'; path: string };
+
+/** Video/audio container info derived from yt-dlp JSON or ffprobe. */
+export interface VideoMeta {
+  /** Display title (video title for YT, filename without ext for local). */
+  title: string;
+  /** Total duration in seconds. */
+  duration: number;
+  /** Video width in pixels. */
+  width: number;
+  /** Video height in pixels. */
+  height: number;
+  /** Duration formatted "MM:SS" or "HH:MM:SS" (precomputed for UI). */
+  durationLabel: string;
+  /** File size in bytes if known (YT: from yt-dlp; local: fs.stat). */
+  sizeBytes?: number;
+  /** Thumbnail URL or cuttiko:// path. YT: from yt-dlp thumbnail. Local: frame extract. */
+  thumbnail?: string;
+  /** YouTube channel name (YT only). */
+  channel?: string;
+  /** Whether the source file has a readable video stream. */
+  hasVideo: boolean;
+  /** Whether the source has an audio stream. */
+  hasAudio: boolean;
+}
+
+/** User-adjustable clip settings. */
+export interface ClipSettings {
+  /** Max clips to produce, 1–20. */
+  maxClips: number;
+  /** Minimum clip duration in seconds. */
+  minDuration: number;
+  /** Maximum clip duration in seconds. */
+  maxDuration: number;
+  /** Compute preference. */
+  computeMode: 'auto' | 'cpu' | 'gpu';
+  /** whisper.cpp model size. */
+  whisperModel: 'tiny' | 'base' | 'small' | 'medium';
+  /** Ollama LLM model tag (e.g. "qwen2.5:3b"). */
+  llmModel: string;
+}
+
+/** One transcript segment from whisper. */
+export interface TranscriptSegment {
+  /** Start time in seconds (float). */
+  start: number;
+  /** End time in seconds (float). */
+  end: number;
+  /** Transcribed text. */
+  text: string;
+}
+
+/** Full transcription output. */
+export interface Transcript {
+  /** Language code ('en', 'auto', etc.). */
+  language: string;
+  /** Segments ordered by start time. */
+  segments: TranscriptSegment[];
+  /** Wall-clock time taken by whisper.cpp, ms. */
+  elapsedMs: number;
+}
+
+/** A candidate clip returned by the LLM, pre-validation. */
+export interface RawClipSegment {
+  start: number;
+  end: number;
+  title: string;
+  reason: string;
+  score: number;
+}
+
+/** A validated, materialized clip ready for preview/export. */
+export interface Clip {
+  /** Stable id (nanoid). */
+  id: string;
+  /** Local file path to the rendered MP4. */
+  filePath: string;
+  /** Cutiko custom protocol URL for preview (e.g. cuttiko://clip/<id>). */
+  previewUrl: string;
+  /** User-facing title from LLM. */
+  title: string;
+  /** Why the LLM chose it. */
+  reason: string;
+  /** Start time in source video, seconds. */
+  start: number;
+  /** End time in source video, seconds. */
+  end: number;
+  /** Duration = end - start. */
+  duration: number;
+  /** LLM confidence score 0–1. */
+  score: number;
+  /** Clip-relative SRT path (always generated). */
+  srtPath: string;
+  /** Optional thumbnail frame path. */
+  thumbnailPath?: string;
+}
+
+/** Progress events. */
+export type Phase =
+  | 'validate'
+  | 'metadata'
+  | 'download'
+  | 'extract'
+  | 'transcribe'
+  | 'analyze'
+  | 'cut'
+  | 'finalize';
+
+export interface JobProgress {
+  jobId: string;
+  phase: Phase;
+  /** 0–100 overall progress. */
+  percent: number;
+  /** Phase-local 0–100 progress, if available. */
+  phasePercent?: number;
+  /** Short status text ("Downloading 42%", "Transcribing segment 12/48"). */
+  detail: string;
+  /** Resolved runtime info ("Running on GPU (Vulkan) · base.en"). */
+  runtimeLabel?: string;
+  /** Elapsed since job start, ms. */
+  elapsedMs: number;
+}
+
+export interface JobComplete {
+  jobId: string;
+  clips: Clip[];
+  meta: VideoMeta;
+  transcript: Transcript;
+}
+
+export interface JobError {
+  jobId: string;
+  phase: Phase;
+  code: ErrorCode;  // from §15
+  message: string;
+  /** Additional debug info — shown in log panel. */
+  debug?: string;
+}
+
+/** Export options for a clip. */
+export interface ExportOptions {
+  /** Output aspect ratio. */
+  aspect: 'original' | 'vertical';  // vertical = 9:16 with center crop
+  /** Caption handling. */
+  captions: 'none' | 'srt' | 'burned' | 'both';
+  /** Target resolution cap (height). 480/720/1080/2160. */
+  maxHeight: 480 | 720 | 1080 | 2160;
+  /** Destination folder. Defaults to ~/Movies/Cuttiko. */
+  outputDir: string;
+}
+
+export interface ExportResult {
+  clipId: string;
+  videoPath: string;
+  srtPath?: string;
+}
+
+/** Ollama status as seen by main. */
+export interface OllamaStatus {
+  running: boolean;
+  mode: 'external' | 'bundled' | 'offline';
+  version?: string;
+  models: Array<{ name: string; size: number }>;
+  error?: string;
+}
+
+/** Whisper / LLM model state. */
+export interface ModelInfo {
+  provider: 'whisper' | 'ollama';
+  name: string;
+  /** Bytes on disk if installed. */
+  size: number;
+  /** Whether fully downloaded + verified. */
+  installed: boolean;
+  /** For whisper: URL to fetch. For ollama: pull name. */
+  source: string;
+}
+
+export interface ModelDownloadProgress {
+  provider: 'whisper' | 'ollama';
+  name: string;
+  bytesReceived: number;
+  totalBytes: number | null;
+  percent: number | null;
+  done: boolean;
+  error?: string;
+}
+```
+
+---
+
+## 6. Main Process — Module by Module
+
+### 6.1 `src/main/main.ts`
+
+**Exports:** nothing (entry point).
+
+**Responsibilities:**
+- Create `BrowserWindow` with security flags.
+- Register custom protocol `cuttiko://` (see §6.13).
+- Register all IPC handlers via `ipc/register.ts`.
+- Install `before-quit` hook that calls `jobManager.killAll()` and `ollama.killBundledIfRunning()`.
+- Initialize logger and electron-store.
+- Register `electron-updater` autoUpdater stub (no-op in dev).
+
+**Window config:**
+
+```ts
+new BrowserWindow({
+  width: 1200, height: 820,
+  minWidth: 900, minHeight: 620,
+  titleBarStyle: 'hiddenInset',      // on macOS; 'hidden' + custom on Win/Linux
+  titleBarOverlay: process.platform === 'win32' ? { color: '#0d0d10', symbolColor: '#e5e5e5', height: 32 } : undefined,
+  backgroundColor: '#0d0d10',
+  webPreferences: {
+    preload: path.join(__dirname, 'preload.js'),
+    contextIsolation: true,
+    nodeIntegration: false,
+    sandbox: false,               // required for preload requiring 'electron'
+    webSecurity: true,
+    spellcheck: false,
+  },
+})
+```
+
+**Startup sequence (function `bootstrap(): Promise<void>`):**
+1. `logger.init()`.
+2. `store.init()`.
+3. `bins.verifyAll()` — throw `E_BIN_MISSING` if any binary missing (log + alert in UI).
+4. `createWindow()`.
+5. `ollama.probeAndStartIfBundled()` — non-blocking, emits `ollama:status` events.
+6. `updater.checkForUpdatesSilently()` — non-blocking, failures swallowed.
+
+### 6.2 `src/main/preload.ts`
+
+**Exports:** nothing (side-effect; calls `contextBridge.exposeInMainWorld`).
+
+**Exposes `window.cuttiko`** exactly as typed below. Every method is a thin wrapper — no logic in preload beyond `ipcRenderer.invoke` and `webUtils.getPathForFile`.
+
+```ts
+interface Cuttiko {
+  // ── Source
+  pickFile: () => Promise<string | null>;
+  getPathForFile: (file: File) => string;
+
+  // ── Clip lifecycle
+  startClip: (payload: { source: Source; settings: ClipSettings }) => Promise<{ jobId: string }>;
+  cancelJob: (payload: { jobId: string }) => Promise<void>;
+  onJobProgress: (cb: (p: JobProgress) => void) => () => void;
+  onJobComplete: (cb: (p: JobComplete) => void) => () => void;
+  onJobError:    (cb: (p: JobError) => void) => () => void;
+
+  // ── Export
+  exportClip: (payload: { clipId: string; options: ExportOptions }) => Promise<ExportResult>;
+  exportAll:  (payload: { jobId: string; options: ExportOptions }) => Promise<ExportResult[]>;
+  showSaveFolderDialog: (defaultPath?: string) => Promise<string | null>;
+  revealInFolder: (payload: { path: string }) => Promise<void>;
+
+  // ── Models
+  getModels: () => Promise<ModelInfo[]>;
+  pullModel: (payload: { provider: 'whisper' | 'ollama'; name: string }) => Promise<void>;
+  deleteModel: (payload: { provider: 'whisper' | 'ollama'; name: string }) => Promise<void>;
+  onModelProgress: (cb: (p: ModelDownloadProgress) => void) => () => void;
+
+  // ── Ollama
+  getOllamaStatus: () => Promise<OllamaStatus>;
+  onOllamaStatus: (cb: (s: OllamaStatus) => void) => () => void;
+  setOllamaMode: (payload: { mode: 'external' | 'bundled' }) => Promise<void>;
+  restartOllama: () => Promise<void>;
+
+  // ── Settings
+  getSettings: () => Promise<ClipSettings & ExportOptions & { theme: 'dark' | 'light' | 'system'; reduceMotion: boolean }>;
+  updateSettings: (payload: Partial<ClipSettings & ExportOptions & { theme: 'dark' | 'light' | 'system'; reduceMotion: boolean }>) => Promise<void>;
+
+  // ── System
+  getSystemInfo: () => Promise<{ gpu: { vendor: string; name: string; vram: number; backend: 'cuda'|'vulkan'|'metal'|'none' }[]; ram: number; diskFree: number }>;
+  getLogsPath: () => Promise<string>;
+  copyDiagnostics: () => Promise<void>;
+  isFirstRun: () => Promise<boolean>;
+  markOnboarded: () => Promise<void>;
+  getAppVersion: () => Promise<string>;
+}
+```
+
+Each `onXxx` returns an unsubscribe function (the preload registers the listener and returns `() => ipcRenderer.removeListener(...)`).
+
+### 6.3 `src/main/ipc/register.ts` and handlers
+
+`register.ts` exports a single function:
+
+```ts
+export function registerIpc(deps: {
+  jobManager: JobManager;
+  models: ModelService;
+  ollama: OllamaService;
+  source: SourceService;
+  settings: SettingsService;
+  exporter: ExportService;
+  system: SystemService;
+  windows: () => BrowserWindow[];
+}): void;
+```
+
+It calls `ipcMain.handle(channel, handler)` for every request channel in §7 and registers zero push channels directly (push happens via `windows().forEach(w => w.webContents.send(...))` inside services).
+
+**Every handler follows this pattern:**
+
+```ts
+ipcMain.handle(IPC.CLIP_START, async (_evt, raw) => {
+  const input = validateClipStart(raw);            // throws E_INVALID_PAYLOAD on bad shape
+  logger.info('ipc:clip:start', { source: input.source.type });
+  return deps.jobManager.startJob(input);
+});
+```
+
+`validateXxx` functions live in `ipc/validators.ts` (new file, add to §4 if created) and use zod **or** hand-written checks — pick zod, it's already common.
+
+### 6.4 `src/main/services/logger.ts`
+
+```ts
+export const logger: {
+  init(): void;                                              // configures electron-log: file at userData/logs/main.log, rotation 5MB × 3
+  info(msg: string, meta?: Record<string, unknown>): void;
+  warn(msg: string, meta?: Record<string, unknown>): void;
+  error(msg: string, err?: unknown, meta?: Record<string, unknown>): void;
+  debug(msg: string, meta?: Record<string, unknown>): void;
+  getLogFilePath(): string;
+};
+```
+
+Rules:
+- Never log file *contents*. Log paths and sizes.
+- Never log user URLs in full — log `url.host + pathname` only.
+- Errors get stack traces.
+
+### 6.5 `src/main/services/store.ts`
+
+Wraps `electron-store`. **Exports a typed singleton** with this schema:
+
+```ts
+interface PersistedSettings {
+  clipSettings: ClipSettings;                 // defaults from presets.ts
+  exportDefaults: ExportOptions;
+  theme: 'dark' | 'light' | 'system';
+  reduceMotion: boolean;
+  ollamaMode: 'external' | 'bundled';
+  onboarded: boolean;
+  lastOutputDir: string;
+}
+```
+
+Exports:
+
+```ts
+export const store: {
+  init(): void;
+  get<K extends keyof PersistedSettings>(k: K): PersistedSettings[K];
+  set<K extends keyof PersistedSettings>(k: K, v: PersistedSettings[K]): void;
+  all(): PersistedSettings;
+};
+```
+
+`init()` sets defaults if missing and validates each value against an enum/range; on invalid value → reset to default and log warning.
+
+### 6.6 `src/main/services/source.ts`
+
+Resolves a `Source` into a pipeline-ready path + metadata.
+
+```ts
+export interface ResolvedSource {
+  videoPath: string;
+  meta: VideoMeta;
+  /** Deletes temp files for YT; no-op for local. */
+  cleanup(): Promise<void>;
+}
+
+export interface SourceService {
+  resolve(source: Source, jobId: string): Promise<ResolvedSource>;
+  /** Cheap validity check without downloading. */
+  inspect(path: string): Promise<{ valid: true; meta: VideoMeta } | { valid: false; code: ErrorCode; message: string }>;
+}
+```
+
+**`resolve` behavior:**
+
+- If `source.type === 'youtube'`:
+  - `const info = await ytdlp.dumpJson(url)` — throws `E_YT_PRIVATE | E_YT_AGERESTRICTED | E_YT_GEOBLOCKED | E_YT_UNAVAILABLE` on specific failures.
+  - `const videoPath = await ytdlp.download(url, jobId, onProgress)`.
+  - `return { videoPath, meta: info, cleanup: () => jobManager.cleanupJob(jobId) }`.
+- If `source.type === 'local'`:
+  - `const stat = await fs.promises.stat(path)` — `E_FILE_NOT_FOUND` if ENOENT, `E_FILE_UNREADABLE` if permission, `E_FILE_EMPTY` if size 0.
+  - `const meta = await ffmpeg.probe(path)` — `E_NO_VIDEO_STREAM` if no video stream.
+  - `return { videoPath: path, meta, cleanup: () => Promise.resolve() }`.
+
+**`inspect`** is called from the renderer on drag/drop/pick to validate *before* the user clicks "Clip it". Same logic as the local branch of `resolve`, no download.
+
+### 6.7 `src/main/services/ytdlp.ts`
+
+```ts
+export interface YtdlpService {
+  dumpJson(url: string, signal?: AbortSignal): Promise<VideoMeta>;
+  download(url: string, jobId: string, onProgress: (p: { percent: number; bytes: number; speed: number }) => void, signal?: AbortSignal): Promise<string>;
+  /** Returns the path of the currently-preferred binary (bundled or updated). */
+  currentBinary(): string;
+  /** Checks GitHub releases; downloads newer binary to userData. */
+  checkForUpdate(): Promise<void>;
+}
+```
+
+**`dumpJson` spawns:** `yt-dlp --dump-json --no-warnings --no-playlist <url>`. Parses stdout as JSON. On non-zero exit, inspects stderr:
+- `Private video` → `E_YT_PRIVATE`
+- `Sign in to confirm your age` → `E_YT_AGERESTRICTED`
+- `not available in your country` → `E_YT_GEOBLOCKED`
+- else → `E_YT_UNAVAILABLE`
+
+**`download` spawns:**
+
+```
+yt-dlp
+  -f  "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best"
+  --merge-output-format mp4
+  --no-playlist
+  --newline
+  -o  <tempDir>/source.%(ext)s
+  <url>
+```
+
+Stdout lines are regex-matched: `/^\[download\]\s+(\d+(?:\.\d+)?)%\s+of\s+~?\s*([\d.]+\w+)\s+at\s+([\d.]+\w+\/s)/`. Each match → `onProgress`. Throttle to max **4 events/sec** (drop intermediate frames).
+
+Returns `<tempDir>/source.mp4` after verifying existence and non-zero size.
+
+**Cancellation:** `signal.aborted` → `child.kill('SIGKILL')`, wait for close, throw `E_CANCELLED`.
+
+**`checkForUpdate`:** queries `https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest`. Compares to embedded `binaryVersion` in `constants.ts`. If newer, downloads asset matching `process.platform` to `userData/bin/yt-dlp[.exe]`. Subsequent `currentBinary()` calls prefer this path.
+
+### 6.8 `src/main/services/ffmpeg.ts`
+
+```ts
+export interface FfmpegService {
+  probe(inputPath: string): Promise<VideoMeta>;
+  extractAudio(inputPath: string, outputWavPath: string, onProgress: (p: number) => void, signal?: AbortSignal): Promise<void>;
+  cutClip(inputPath: string, outputPath: string, start: number, end: number, signal?: AbortSignal): Promise<void>;
+  cutClipReencode(inputPath: string, outputPath: string, start: number, end: number, opts: { aspect: 'original' | 'vertical'; maxHeight: number; srtPath?: string }, onProgress: (p: number) => void, signal?: AbortSignal): Promise<void>;
+  extractThumbnail(inputPath: string, timestamp: number, outputPath: string): Promise<void>;
+}
+```
+
+**`probe`** runs `ffprobe -v quiet -print_format json -show_format -show_streams <path>`. Parses: `format.duration`, `format.size`, first video stream `width/height`, presence of `audio` stream. Returns `VideoMeta` with `hasVideo`/`hasAudio` set.
+
+**`extractAudio`** runs:
+
+```
+ffmpeg -y -i <input>
+  -vn -ac 1 -ar 16000 -c:a pcm_s16le
+  -progress pipe:1 -nostats
+  <output.wav>
+```
+
+Parses `-progress pipe:1` key=value lines (`out_time_ms`). Progress = `out_time_ms / (duration * 1_000_000)`.
+
+**`cutClip`** (stream copy — near-instant):
+
+```
+ffmpeg -y -ss <start> -to <end> -i <input> -c copy -avoid_negative_ts make_zero <output>
+```
+
+**`cutClipReencode`** (aspect reformat and/or burn-in):
+
+```
+ffmpeg -y -ss <start> -to <end> -i <input>
+  -vf "<crop_scale_filters>,<subtitles_filter>"
+  -c:v libx264 -preset medium -crf 20
+  -c:a aac -b:a 192k
+  -progress pipe:1 -nostats
+  <output>
+```
+
+Where:
+- For `aspect === 'vertical'`:
+  `crop=ih*9/16:ih,scale=-2:'min(ih,{maxHeight})'`
+- For `aspect === 'original'`:
+  `scale=-2:'min(ih,{maxHeight})'`
+- If `srtPath` provided: append `,subtitles='<path>':force_style='FontName=Arial,FontSize=24,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,Outline=2,Alignment=2'`
+
+Path to srt must be escaped (colons, backslashes) — provide a `ffmpegEscapePath(p: string): string` helper.
+
+**`extractThumbnail`:** `ffmpeg -y -ss <t> -i <input> -frames:v 1 -q:v 4 <output.jpg>`.
+
+All functions use `spawn` (never `exec`). All accept `AbortSignal`. All map `close code !== 0` → inspect stderr for patterns (`No such file`, `Invalid data`, `Permission denied`) → throw corresponding error code.
+
+### 6.9 `src/main/services/whisper.ts`
+
+```ts
+export interface WhisperService {
+  /** Selects the correct binary based on computeMode + detected GPU. */
+  pickBinary(mode: 'auto' | 'cpu' | 'gpu'): Promise<{ path: string; backend: 'cpu' | 'vulkan' | 'metal' | 'cuda' }>;
+  /** Ensures the requested model is downloaded; throws E_MODEL_MISSING if not. */
+  ensureModel(model: ClipSettings['whisperModel']): Promise<string>;  // returns model path
+  /** Runs transcription in a worker thread. */
+  transcribe(opts: {
+    wavPath: string;
+    model: ClipSettings['whisperModel'];
+    computeMode: ClipSettings['computeMode'];
+    onProgress: (p: number) => void;
+    signal?: AbortSignal;
+  }): Promise<Transcript>;
+}
+```
+
+**`pickBinary`** logic:
+1. If `mode === 'cpu'` → `whisper-cpu`.
+2. If `mode === 'gpu'` or `'auto'`:
+   - `const gpu = await gpuService.detect()`.
+   - If no GPU → `whisper-cpu`.
+   - If macOS arm64 → `whisper-metal` (backend `'metal'`).
+   - If Linux/Windows and gpu has Vulkan → `whisper-vulkan` (backend `'vulkan'`).
+   - Else → `whisper-cpu`.
+
+**`transcribe`** spawns the worker thread `workers/transcribe.worker.ts` via `new Worker(path, { workerData: { binary, modelPath, wavPath } })`. Worker posts `{ type: 'progress', percent }` messages and a final `{ type: 'done', transcript }` or `{ type: 'error', message }`. Main resolves/rejects accordingly. On abort, `worker.terminate()`.
+
+**Worker `transcribe.worker.ts` behavior:**
+- Spawns the whisper binary with args:
+  `-m <modelPath> -f <wavPath> -oj -of <outPrefix> --print-progress`
+- Progress lines from stderr (`progress = X%`) → `parentPort.postMessage({ type: 'progress', percent })`.
+- On close: reads `<outPrefix>.json`, maps whisper's JSON segments to `TranscriptSegment[]`, posts `done`.
+
+### 6.10 `src/main/services/ollama.ts`
+
+```ts
+export interface OllamaService {
+  /** Probes localhost:11434; if bundled mode and unreachable, spawns bundled. */
+  probeAndStartIfBundled(): Promise<void>;
+  /** Current status — cached from last probe. */
+  status(): OllamaStatus;
+  /** Analyses a transcript and returns validated clip candidates. */
+  analyze(opts: {
+    transcript: Transcript;
+    settings: ClipSettings;
+    videoDuration: number;
+    computeMode: ClipSettings['computeMode'];
+    onProgress: (p: number) => void;
+    signal?: AbortSignal;
+  }): Promise<RawClipSegment[]>;
+  /** Streams a model pull; emits progress via ModelsService. */
+  pullModel(name: string, onProgress: (p: ModelDownloadProgress) => void): Promise<void>;
+  setMode(mode: 'external' | 'bundled'): Promise<void>;
+  restart(): Promise<void>;
+  killBundledIfRunning(): void;
+}
+```
+
+**Base URL:** `http://127.0.0.1:11434`.
+
+**`probeAndStartIfBundled`:**
+- `GET /api/tags` with 1s timeout.
+- If reachable → `status = { running: true, mode: store.get('ollamaMode'), models, version }` (version from `GET /api/version`).
+- If not reachable and `ollamaMode === 'bundled'`:
+  - If `userData/ollama/` has binary → spawn it as child, wait for `/api/tags` to be reachable (poll 500ms, 30s timeout).
+  - Else → `status = { running: false, mode: 'offline', error: 'Ollama not installed' }`.
+- Emit `ollama:status` to all windows via IPC.
+
+**`analyze` prompt template** (this exact structure — do not paraphrase):
+
+```
+You are a video editor that selects short clips for social media.
+
+Given a transcript of a video, choose up to {maxClips} segments that would make engaging short clips.
+Each clip MUST be between {minDuration} and {maxDuration} seconds long.
+Prefer moments with a clear hook, emotion, reveal, or strong opinion.
+Clips must not overlap each other.
+
+Video total duration: {videoDuration} seconds.
+
+Transcript (each line: [start-end] text):
+{transcriptLines}
+
+Respond with ONLY valid JSON, no prose, matching this schema:
+[
+  { "start": <number seconds>, "end": <number seconds>, "title": "<short title>", "reason": "<one sentence>", "score": <0-1> }
+]
+
+Rules:
+- "start" and "end" MUST be numbers with one decimal place.
+- "end" - "start" MUST be within [{minDuration}, {maxDuration}].
+- "start" >= 0 and "end" <= {videoDuration}.
+- Return AT MOST {maxClips} clips.
+- Return clips sorted by "score" descending.
+- If nothing qualifies, return [].
+```
+
+**POST to `/api/chat`:**
+
+```ts
+{
+  model: settings.llmModel,
+  messages: [{ role: 'user', content: prompt }],
+  stream: false,
+  format: 'json',
+  options: {
+    temperature: 0.4,
+    num_gpu: computeMode === 'cpu' ? 0 : computeMode === 'gpu' ? 99 : undefined,
+    num_thread: computeMode === 'cpu' ? os.cpus().length : undefined,
+  }
+}
+```
+
+**Response parsing:**
+1. `JSON.parse(response.message.content)` — if fails, retry once with stricter prompt appending `"Your previous response was not valid JSON. Return ONLY a JSON array, nothing else."`.
+2. Validate each element against `RawClipSegment` shape.
+3. **Post-filter (this is required, do not skip):**
+   - Drop clips with `end - start < minDuration * 0.8`.
+   - Clamp `end = Math.min(end, start + maxDuration)`.
+   - Drop clips with `start < 0` or `end > videoDuration`.
+   - Sort by `score` descending.
+   - `slice(0, maxClips)`.
+4. If zero remain after filtering → retry once with stricter prompt. If still zero → throw `E_NO_CLIPS_FOUND`.
+5. If Ollama returns HTTP 500 with `memory` in body → retry once with `num_gpu: 20`, then `0`. If still fails → `E_OLLAMA_OOM`.
+
+**Bundled Ollama install:** on first `setMode('bundled')`:
+- Download the official installer/binary for `process.platform` from `https://ollama.com/download/ollama-<platform>` to `userData/ollama/`.
+- On Windows: run the installer silently, then resolve `ollama.exe` path (typically `%LOCALAPPDATA%\Programs\Ollama\ollama.exe`).
+- On macOS/Linux: unpack binary to `userData/ollama/ollama`, `chmod +x`.
+- Then spawn as child. Track `bundledPid`.
+
+### 6.11 `src/main/services/jobManager.ts`
+
+The orchestrator. One active job at a time (queue if needed — MVP: reject with `E_JOB_IN_PROGRESS`).
+
+```ts
+export interface JobManager {
+  startJob(input: { source: Source; settings: ClipSettings }): Promise<{ jobId: string }>;
+  cancelJob(jobId: string): Promise<void>;
+  killAll(): Promise<void>;
+  cleanupJob(jobId: string): Promise<void>;
+  getJob(jobId: string): { jobId: string; phase: Phase; settings: ClipSettings } | null;
+  getActiveClipPaths(): ReadonlySet<string>;   // for protocol allowlist
+}
+```
+
+**Internal job record:**
+
+```ts
+interface Job {
+  jobId: string;
+  settings: ClipSettings;
+  tempDir: string;                 // app.getPath('temp')/cuttiko/<jobId>
+  phase: Phase;
+  startedAt: number;
+  cancelled: boolean;
+  abortController: AbortController;
+  processes: Set<ChildProcess>;
+  clips: Clip[];                   // populated at cut phase
+}
+```
+
+**`startJob` flow:**
+
+1. If there is an active job → throw `E_JOB_IN_PROGRESS`.
+2. Create `jobId = nanoid()`. Create `tempDir`. Register job in `Map`.
+3. Emit initial progress `{ phase: 'validate', percent: 0 }`.
+4. `resolved = await sourceService.resolve(source, jobId)` — emit `metadata` progress.
+5. Emit `phase: 'download', percent` with granular updates if YT, skip if local.
+6. `await ffmpeg.extractAudio(resolved.videoPath, audioWavPath, onProgress, signal)`.
+7. `await whisper.transcribe(...)` — emit `transcribe` progress.
+8. `await ollama.analyze(...)` — emit `analyze` progress.
+9. For each `RawClipSegment`:
+   - Cut clip to `{tempDir}/clips/clip_<i>.mp4` (stream copy).
+   - Generate SRT to `{tempDir}/clips/clip_<i>.srt` (clip-relative timestamps).
+   - Extract thumbnail to `{tempDir}/clips/clip_<i>.jpg`.
+   - Build `Clip` object; register path in protocol allowlist.
+10. Emit `clip:complete`.
+11. **Do not** call `resolved.cleanup()` yet — the user needs the files for preview. Clean up on `exportAll` completion, on cancel, on job dismissal, and on `before-quit`.
+
+**Progress emission throttle:** at most 10 IPC `clip:progress` messages per second per job. Aggregate intermediate updates; always send the final update of a phase.
+
+**Error mapping:** catch per phase; wrap error into `JobError` with `phase`, `code`, `message`. Call `resolved.cleanup()` unless phase ≤ `cut` (preserve clips for inspection). Emit `clip:error`.
+
+**`killAll`:** iterate jobs, `abortController.abort()`, `proc.kill('SIGKILL')` on every tracked child, `fs.rm(tempDir)`. Called in `before-quit`.
+
+### 6.12 `src/main/services/models.ts`
+
+```ts
+export interface ModelService {
+  list(): Promise<ModelInfo[]>;
+  pull(provider: 'whisper' | 'ollama', name: string, onProgress: (p: ModelDownloadProgress) => void): Promise<void>;
+  delete(provider: 'whisper' | 'ollama', name: string): Promise<void>;
+  whisperModelPath(model: ClipSettings['whisperModel']): string;   // userData/models/ggml-<model>.bin
+  isWhisperInstalled(model: ClipSettings['whisperModel']): Promise<boolean>;
+}
+```
+
+**Whisper model files:**
+- Stored at `userData/models/ggml-<name>.bin`.
+- Download URL per model (hardcode in `presets.ts`):
+  - `tiny`  → `https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.en.bin` (~75 MB)
+  - `base`  → `.../ggml-base.en.bin` (~142 MB)
+  - `small` → `.../ggml-small.en.bin` (~466 MB)
+  - `medium`→ `.../ggml-medium.en.bin` (~1.5 GB)
+- Download via `https` module with a `.part` file, rename on success, verify SHA-256 (hardcode sha in `presets.ts`).
+- On any failure → delete `.part`, emit error.
+
+**Ollama models:** delegate to `ollama.pullModel`.
+
+**Delete:** `fs.rm` for whisper; `DELETE /api/delete` for Ollama.
+
+### 6.13 `src/main/services/protocol.ts`
+
+```ts
+export function registerCuttikoProtocol(getAllowlist: () => ReadonlySet<string>): void;
+```
+
+Registers `protocol.handle('cuttiko', ...)` for scheme `cuttiko`. Uses `protocol.registerSchemesAsPrivileged` in `main.ts` **before** `app.ready`:
+
+```ts
+protocol.registerSchemesAsPrivileged([{
+  scheme: 'cuttiko',
+  privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true, bypassCSP: false },
+}]);
+```
+
+**Request format:** `cuttiko://<kind>/<id>` where `kind ∈ { 'clip', 'thumb' }` and `id` is a clip id or thumbnail id.
+
+**Handler:** look up absolute path from an allowlist keyed by `id` (maintained by `jobManager`). If missing or not in `getAllowlist()` → respond 404. Stream the file via `net.fetch(pathToFileURL(absolutePath).toString())`.
+
+**Never serve arbitrary paths** — the id → path map is the only source of truth.
+
+### 6.14 `src/main/services/gpu.ts`
+
+```ts
+export interface GpuService {
+  detect(): Promise<Array<{ vendor: string; name: string; vram: number; backend: 'cuda' | 'vulkan' | 'metal' | 'none' }>>;
+  bestBackend(): Promise<'cuda' | 'vulkan' | 'metal' | 'none'>;
+}
+```
+
+Implementation uses `systeminformation.graphics()`. On macOS arm64, always report `{ vendor: 'Apple', backend: 'metal' }`. On Windows/Linux, if any controller has `vram > 0` → `vulkan` (unless `vendor` matches `nvidia` and a `cuda` env check passes — for MVP, always `vulkan`).
+
+### 6.15 `src/main/services/bins.ts`
+
+```ts
+export interface BinsService {
+  verifyAll(): Promise<void>;                          // throws E_BIN_MISSING
+  path(name: 'ytdlp' | 'ffmpeg' | 'ffprobe' | 'whisper-cpu' | 'whisper-vulkan' | 'whisper-metal'): string;
+  /** Asar-unpack aware path resolution. */
+  resolve(relPath: string): string;
+}
+```
+
+`resolve` uses `process.resourcesPath` when packaged, `path.join(__dirname, '../../resources')` otherwise. If the resolved path contains `app.asar`, replace with `app.asar.unpacked` (required for spawned binaries).
+
+---
+
+## 7. IPC Contract (full table)
+
+All request channels are `ipcMain.handle`. All events are `webContents.send` to every window. Payload types come from §5.
+
+| Channel | Direction | Payload | Response |
+| :--- | :--- | :--- | :--- |
+| `clip:start` | renderer → main | `{ source: Source; settings: ClipSettings }` | `{ jobId: string }` |
+| `clip:cancel` | renderer → main | `{ jobId: string }` | `void` |
+| `clip:progress` | main → renderer | `JobProgress` | — |
+| `clip:complete` | main → renderer | `JobComplete` | — |
+| `clip:error` | main → renderer | `JobError` | — |
+| `export:one` | renderer → main | `{ clipId: string; options: ExportOptions }` | `ExportResult` |
+| `export:all` | renderer → main | `{ jobId: string; options: ExportOptions }` | `ExportResult[]` |
+| `export:chooseFolder` | renderer → main | `{ defaultPath?: string }` | `string \| null` |
+| `export:reveal` | renderer → main | `{ path: string }` | `void` |
+| `models:list` | renderer → main | — | `ModelInfo[]` |
+| `models:pull` | renderer → main | `{ provider: 'whisper' \| 'ollama'; name: string }` | `void` |
+| `models:delete` | renderer → main | `{ provider; name }` | `void` |
+| `models:progress` | main → renderer | `ModelDownloadProgress` | — |
+| `ollama:status:get` | renderer → main | — | `OllamaStatus` |
+| `ollama:status` | main → renderer | `OllamaStatus` | — |
+| `ollama:mode:set` | renderer → main | `{ mode: 'external' \| 'bundled' }` | `void` |
+| `ollama:restart` | renderer → main | — | `void` |
+| `settings:get` | renderer → main | — | `PersistedSettings` (subset) |
+| `settings:update` | renderer → main | `Partial<PersistedSettings>` | `void` |
+| `source:pickFile` | renderer → main | — | `string \| null` |
+| `source:inspect` | renderer → main | `{ path: string }` | inspect result |
+| `system:info` | renderer → main | — | `{ gpu: [...]; ram; diskFree }` |
+| `system:logsPath` | renderer → main | — | `string` |
+| `system:copyDiagnostics` | renderer → main | — | `void` |
+| `system:isFirstRun` | renderer → main | — | `boolean` |
+| `system:markOnboarded` | renderer → main | — | `void` |
+| `system:appVersion` | renderer → main | — | `string` |
+
+**Note:** `source:pickFile` and `source:inspect` are *additions* beyond the earlier plan — required for the local-file flow. Include them.
+
+---
+
+## 8. Renderer — Store Shapes
+
+All Zustand stores live in `src/renderer/stores/`. Use `create<T>()` with the `devtools` middleware in dev.
+
+### `app.ts`
+
+```ts
+interface AppState {
+  theme: 'dark' | 'light' | 'system';
+  reduceMotion: boolean;
+  sidebarCollapsed: boolean;
+  appVersion: string;
+  onboarded: boolean;
+  setTheme(t: AppState['theme']): void;
+  setReduceMotion(v: boolean): void;
+  toggleSidebar(): void;
+  bootstrap(): Promise<void>;   // fetch version, onboarded, settings
+}
+```
+
+### `job.ts`
+
+```ts
+type JobPhase = Phase;   // from shared/types
+
+interface JobState {
+  status: 'idle' | 'running' | 'complete' | 'error';
+  jobId: string | null;
+  phase: JobPhase | null;
+  percent: number;              // 0–100
+  phasePercent: number | null;  // 0–100 within phase
+  detail: string;
+  runtimeLabel: string;
+  startedAt: number | null;
+  elapsedMs: number;
+  meta: VideoMeta | null;
+  clips: Clip[];
+  transcript: Transcript | null;
+  error: JobError | null;
+  logs: string[];               // last 500 lines
+
+  // Actions
+  begin(payload: { source: Source; settings: ClipSettings }): Promise<void>;
+  cancel(): Promise<void>;
+  reset(): void;
+  // Event subscriptions (called by useJob hook)
+  _onProgress(p: JobProgress): void;
+  _onComplete(p: JobComplete): void;
+  _onError(p: JobError): void;
+  _pushLog(line: string): void;
+}
+```
+
+### `settings.ts`
+
+```ts
+interface SettingsState {
+  clipSettings: ClipSettings;
+  exportDefaults: ExportOptions;
+  loaded: boolean;
+  load(): Promise<void>;
+  updateClipSettings(patch: Partial<ClipSettings>): Promise<void>;
+  updateExportDefaults(patch: Partial<ExportOptions>): Promise<void>;
+}
+```
+
+`update*` calls `window.cuttiko.updateSettings` and updates local state optimistically.
+
+### `models.ts`
+
+```ts
+interface ModelsState {
+  models: ModelInfo[];
+  activeDownloads: Record<string, ModelDownloadProgress>;   // key = `${provider}:${name}`
+  loading: boolean;
+  refresh(): Promise<void>;
+  pull(provider: 'whisper' | 'ollama', name: string): Promise<void>;
+  remove(provider: 'whisper' | 'ollama', name: string): Promise<void>;
+  _onProgress(p: ModelDownloadProgress): void;
+}
+```
+
+### `ollama.ts`
+
+```ts
+interface OllamaState {
+  status: OllamaStatus | null;
+  loading: boolean;
+  refresh(): Promise<void>;
+  setMode(mode: 'external' | 'bundled'): Promise<void>;
+  restart(): Promise<void>;
+  _onStatus(s: OllamaStatus): void;
+}
+```
+
+---
+
+## 9. Renderer — Hooks
+
+Thin wrappers that wire `window.cuttiko.*` event subscriptions into stores. Each returns a cleanup `useEffect`.
+
+```ts
+// hooks/useJob.ts
+export function useJob() {
+  // subscribes to onJobProgress / onJobComplete / onJobError, forwards to useJobStore
+  // returns { status, phase, percent, detail, clips, error, cancel, start, reset }
+}
+
+// hooks/useModels.ts — { models, activeDownloads, refresh, pull, remove }
+// hooks/useOllama.ts — { status, refresh, setMode, restart }
+// hooks/useSource.ts — { pickFile, inspect, getPathForFile }
+// hooks/useSettings.ts — { clipSettings, exportDefaults, updateClipSettings, updateExportDefaults }
+```
+
+---
+
+## 10. Renderer — Screens (component contracts)
+
+Every screen is a **default export** function component with no props (state comes from stores/hooks). Each screen wraps its top-level content in `<motion.div variants={pageEnter} initial="initial" animate="animate" exit="exit">`.
+
+### 10.1 `OnboardingScreen.tsx`
+
+**States:** `step: 0 | 1 | 2 | 3`.
+
+**Internal step components:**
+
+- **`<Welcome onNext={() => setStep(1)} />`** — logo, tagline, one `Button`.
+- **`<Detect onNext onInstallOllama />`** — runs `getSystemInfo` and `getOllamaStatus` on mount. Renders a list of `<CheckRow label status detail />` rows: "Ollama", "GPU", "Disk space". Each `CheckRow` shows a spinner while probing, a check or cross when done. If Ollama missing → buttons `[Install Ollama]` (opens `https://ollama.com/download` via `shell.openExternal`) and `[I have it → Retry]`.
+- **`<Download onNext />`** — reads `useModels()`. Shows one `<ModelDownloader provider name />` card per required model: whisper `base`, ollama `qwen2.5:3b`. Button `[Download all]` triggers pulls sequentially. `onNext` enabled once both are `installed: true`.
+- **`<Ready onDone />`** — confetti-lite via animate-ui `motion` burst. Button `[Start clipping]` → `markOnboarded()` → navigate to `/`.
+
+**Route:** `/onboarding` — redirect here on boot if `isFirstRun()` returns true.
+
+### 10.2 `HomeScreen.tsx`
+
+**Sections (top to bottom):**
+
+1. `<h1>Create AI clips</h1>` + subtitle.
+2. `<SourceTabs value onChange>` — animate-ui `Tabs` with two triggers: `YouTube` and `From disk`.
+3. `value === 'youtube'` → `<UrlInput onResolved={(meta, url) => setSource({ type:'youtube', url }) } />`
+4. `value === 'disk'` → `<DropZone onResolved={(path) => setSource({ type:'local', path })} />`
+5. `source && meta && <VideoCard meta onClear={() => setSource(null)} />` — animate-ui `motion.div` with `slideUp + fade` when it appears; `AnimatePresence` for exit.
+6. `<ClipSettingsPanel />` — always visible.
+7. `<Button size="lg" disabled={!source || !meta} onClick={handleClipIt}>✨ Clip it</Button>` — on click → `useJob().start({ source, settings })` then navigate to `/processing`.
+
+**`handleClipIt` guards:** if source is null → no-op. If `settings.maxDuration <= settings.minDuration` → toast `E_INVALID_SETTINGS`.
+
+### 10.3 `ProcessingScreen.tsx`
+
+**On mount:** if `jobStore.status === 'idle'` → `navigate('/')` (can't be here without a job).
+
+**Sections:**
+- `<PhaseStepper phases={PHASES} current={phase} completed={completedPhases} />` — vertical stepper, each row `{ icon, label, detail }`. Active row animates a gradient shimmer. Completed check pops with spring.
+- `<Progress value={percent} />` — animate-ui `motion` width animation.
+- Runtime badge row: `Running on {runtimeLabel}` + `Elapsed {formatTime(elapsedMs)}` — updates every 1s via `setInterval`.
+- `[Cancel]` button → opens `<ConfirmDialog title="Cancel job?" onConfirm={() => cancel()} />`.
+- `[Show log ▾]` → collapsible `<LiveLog logs={logs} />` — monospace, auto-scroll to bottom unless user scrolled up.
+
+**On `status === 'complete'`** → `navigate('/results')`.
+**On `status === 'error'`** → show error card with code + message + `[Back to Home]` + `[Copy diagnostics]`.
+
+**Phases list (in order):** `['metadata','download','extract','transcribe','analyze','cut','finalize']`. For local source, `download` row is skipped (do not render).
+
+### 10.4 `ResultsScreen.tsx`
+
+**On mount:** if `clips.length === 0` → navigate to `/`.
+
+**Sections:**
+- Header: `Found {n} clips from "{meta.title}"`, `[Export all]`, `[← New clip]`.
+- `<ClipGrid clips onExport onTrim />` — responsive grid (§14).
+- `[Export all]` → `<ExportDialog open onConfirm={...} />`.
+- `[New clip]` → `jobStore.reset()` + `navigate('/')`.
+
+### 10.5 `SettingsScreen.tsx`
+
+**Layout:** `<div className="grid gap-6 lg:grid-cols-[240px_1fr]">` — left nav (list of sections), right content. On `<1024px`, single column with accordion.
+
+**Sections rendered as `<Card>` blocks:**
+- `<Models />` — reads `useModels()`. Grid of whisper models (one `<ModelCard />` each), then Ollama models. Each card has `Pull` / `Delete` button.
+- `<Ollama />` — radio between External/Bundled, status row, `[Restart]` if bundled.
+- `<Compute />` — default `computeMode` radio, GPU list from `getSystemInfo()`.
+- `<Export />` — default export options (aspect, captions, maxHeight, outputDir picker).
+- `<Appearance />` — theme radio, reduce-motion switch.
+- `<Diagnostics />` — `[Open logs folder]`, `[Copy diagnostics]`, `[Check for updates]`, version string.
+
+**Every section reads from `useSettings()` / `useModels()` / `useOllama()`; every change persists immediately via the store hooks. No "Save" button.**
+
+---
+
+## 11. Renderer — Components
+
+### `<UrlInput />`
+
+**Props:** `{ onResolved: (meta: VideoMeta, url: string) => void }`.
+
+**Behavior:**
+- Input with placeholder `https://youtube.com/watch?v=…`.
+- Paste listener auto-starts metadata fetch when a valid YT URL is detected.
+- Debounced 500ms on change. Fetches via `source.inspect`? No — YouTube metadata requires `yt-dlp --dump-json`. **Add a channel `source:inspectYoutube`** that runs `ytdlp.dumpJson` without downloading. Include it in §7.
+- Loading state: input shows a spinner on the right.
+- Error state: red border + error text below.
+
+### `<DropZone />`
+
+**Props:** `{ onResolved: (path: string) => void }`.
+
+**Behavior:**
+- Drag-over: `border-primary bg-primary/5` + subtle pulse animation.
+- Drop: for each file, `window.cuttiko.getPathForFile(file)` → `source.inspect(path)` → on success call `onResolved(path)`; on failure toast error.
+- Click → `pickFile()` → same inspect flow.
+- Accept only `.mp4 .mkv .webm .mov .m4v .avi` — check extension *and* let FFprobe validate.
+- While inspecting: overlay spinner with "Inspecting…".
+
+### `<VideoCard />`
+
+**Props:** `{ meta: VideoMeta; onClear: () => void }`.
+
+Renders thumbnail (fallback to a film icon), title (truncate 2 lines), meta row `durationLabel · {width}×{height} · {sizeBytes human}`. Top-right `X` button clears.
+
+### `<ClipSettingsPanel />`
+
+**Props:** none (reads `useSettings()`).
+
+Renders:
+- Presets row: three `Button`s — `Quick`, `Balanced`, `HQ` — that overwrite settings via `updateClipSettings`. Active preset inferred by matching current values.
+- `Slider` for `maxClips` (1–20) with live value label.
+- `Slider` for `minDuration` (5–120) and `maxDuration` (minDuration+5 – 300); `maxDuration` slider min binding is `minDuration + 5` — enforce in UI, validate in store.
+- `RadioGroup` for `computeMode` — three options.
+- `Select` for `whisperModel` — options show sizes: `tiny (~75 MB)`, `base (~142 MB)`, etc. Disable models not installed, with a hint `Install in Settings`.
+
+### `<PhaseStepper />`
+
+**Props:** `{ phases: { key: Phase; label: string }[]; current: Phase; completed: Set<Phase>; details: Partial<Record<Phase, string>> }`.
+
+Each row: `<motion.div layout>` containing icon (`Check` if completed, `Loader2` spinning if current, `Circle` otherwise) + label + optional detail. Completed icon enters with `scale: [0.8, 1.1, 1]`, `transition: { type: 'spring', stiffness: 400, damping: 15 }`.
+
+### `<LiveLog />`
+
+**Props:** `{ logs: string[] }`.
+
+`<pre>` in a fixed-height scroll container, monospace, `text-xs`, auto-scroll only if user is at the bottom.
+
+### `<ClipCard />`
+
+**Props:** `{ clip: Clip; index: number; onExport: () => void; onTrim: () => void }`.
+
+- `motion.div` wrapper participates in stagger (§12).
+- `<ClipPreview>` inline.
+- Title (2-line truncate), score badge with color: `>=0.8 emerald`, `>=0.6 amber`, else `rose`.
+- Meta row: duration + `start`–`end` formatted.
+- Actions: `[Trim]`, `[Export]`.
+- Hover: subtle `y: -2` lift (respect reduceMotion).
+
+### `<ClipPreview />`
+
+**Props:** `{ src: string; poster?: string }` where `src` is a `cuttiko://` URL.
+
+Native `<video controls preload="metadata" />`. Poster if available. No custom controls (MVP).
+
+### `<TrimSheet />`
+
+**Props:** `{ clip: Clip; open: boolean; onOpenChange: (v: boolean) => void; onSave: (start: number, end: number) => void }`.
+
+**MVP:** two `Input type="number"` fields (start, end, seconds) + a `Slider` dual-thumb for start/end over `[0, clip.duration]` mapped to source time. On save → `onSave` — main must support re-cutting; add channel `clip:retrim` in §7 that re-runs `ffmpeg.cutClip` and updates `Clip`.
+
+### `<ExportDialog />`
+
+**Props:** `{ open: boolean; onOpenChange: (v: boolean) => void; target: 'one' | 'all'; clipId?: string; jobId?: string }`.
+
+Contains a form with:
+- Aspect `RadioGroup` (`Original (fast)` / `9:16 vertical (re-encode)`).
+- Captions `RadioGroup` (`None` / `SRT file` / `Burned-in` / `Both`).
+- Quality `Select` (480 / 720 / 1080 / 2160).
+- Output folder input + `Browse` button (calls `chooseFolder`).
+- If `aspect === 'vertical'` or `captions ∈ {burned, both}` → show amber warning row: `Re-encoding will take a bit longer.`
+- `[Cancel]` / `[Export]` — on Export → `exportClip` or `exportAll`. Show a progress toast via sonner; on success → toast with `[Open folder]` action.
+
+### `<ConfirmDialog />`
+
+**Props:** `{ open; title; description; confirmLabel?; cancelLabel?; variant?: 'default' | 'destructive'; onConfirm; onOpenChange }`. Wraps shadcn `AlertDialog`.
+
+### `<ModelCard />` / `<ModelDownloader />`
+
+`<ModelCard>`: `{ model: ModelInfo; onPull; onDelete }`. Shows name, size, install state, action button.
+`<ModelDownloader>`: `{ provider; name; onDone? }`. Shows a `Progress` bar while `activeDownloads[key]` exists.
+
+### `<StatusPill />`
+
+Reads `useOllama()`. Renders a pill with a colored dot (green/amber/red) and text (`Ollama ready` / `No model` / `Ollama offline`). Clicking navigates to `/settings#ollama`.
+
+---
+
+## 12. Motion System (`lib/motion.ts`)
+
+Export these variants. **All motion respects `reduceMotion`** — provide `MotionConfig reducedMotion="user"` at the app root and additionally check `useAppStore.getState().reduceMotion` for JS-driven animations.
+
+```ts
+export const pageEnter = {
+  initial: { opacity: 0, y: 12 },
+  animate: { opacity: 1, y: 0, transition: { duration: 0.25, ease: [0.22, 1, 0.36, 1] } },
+  exit:    { opacity: 0, y: -8, transition: { duration: 0.18 } },
+};
+
+export const staggerContainer = {
+  animate: { transition: { staggerChildren: 0.05, delayChildren: 0.05 } },
+};
+
+export const staggerItem = {
+  initial: { opacity: 0, y: 10 },
+  animate: { opacity: 1, y: 0, transition: { duration: 0.22, ease: [0.22, 1, 0.36, 1] } },
+};
+
+export const cardAppear = {
+  initial: { opacity: 0, y: 20, scale: 0.98 },
+  animate: { opacity: 1, y: 0, scale: 1, transition: { type: 'spring', stiffness: 260, damping: 26 } },
+  exit:    { opacity: 0, scale: 0.98, transition: { duration: 0.15 } },
+};
+
+export const dialogSpring = {
+  initial: { opacity: 0, scale: 0.96, y: 8 },
+  animate: { opacity: 1, scale: 1, y: 0, transition: { type: 'spring', stiffness: 300, damping: 30 } },
+  exit:    { opacity: 0, scale: 0.97, y: 8, transition: { duration: 0.15 } },
+};
+
+export const phaseCheckPop = {
+  initial: { scale: 0.6, opacity: 0 },
+  animate: { scale: 1, opacity: 1, transition: { type: 'spring', stiffness: 500, damping: 18 } },
+};
+
+export const shimmerGradient = {
+  animate: { backgroundPosition: ['200% 0%', '-200% 0%'], transition: { duration: 1.6, repeat: Infinity, ease: 'linear' } },
+};
+```
+
+**animate-ui usage:** use animate-ui's `AnimatedTabs`, `SegmentedControl`, `AnimatedDialog`, `AnimatedSheet`, `AnimatedTooltip`, `AnimatedProgress` where the library provides them. For anything not in animate-ui, use `motion.*` directly with the variants above.
+
+---
+
+## 13. Styling Tokens
+
+`globals.css` — dark-first Tailwind config. Accent: violet.
+
+```css
+:root {
+  --background: 240 10% 4%;
+  --foreground: 0 0% 98%;
+  --card: 240 8% 7%;
+  --card-foreground: 0 0% 98%;
+  --primary: 262 83% 58%;
+  --primary-foreground: 0 0% 100%;
+  --secondary: 240 6% 12%;
+  --secondary-foreground: 0 0% 92%;
+  --muted: 240 6% 12%;
+  --muted-foreground: 240 4% 65%;
+  --accent: 262 83% 58%;
+  --accent-foreground: 0 0% 100%;
+  --destructive: 0 72% 51%;
+  --destructive-foreground: 0 0% 100%;
+  --success: 152 69% 45%;
+  --warning: 38 92% 50%;
+  --border: 240 6% 16%;
+  --input: 240 6% 16%;
+  --ring: 262 83% 58%;
+  --radius: 0.75rem;
+}
+```
+
+- `<html class="dark">` by default; `next-themes` toggles it.
+- Font: `Inter Variable` (bundled in `resources/fonts` or via CDN preload — prefer bundled for offline).
+- `font-mono`: `JetBrains Mono` for log panel only.
+
+---
+
+## 14. Responsive Rules
+
+Window min: 900 × 620.
+
+| Breakpoint | Sidebar | Home layout | Clip grid | Settings |
+| :--- | :--- | :--- | :--- | :--- |
+| `<1100px` | icon-only (`w-16`) | single col, `px-6` | `grid-cols-1` | single col + accordion |
+| `1100–1399px` | full (`w-56`) | single col, `max-w-3xl mx-auto` | `grid-cols-2` | 2 col |
+| `≥1400px` | full | single col, `max-w-3xl mx-auto` | `grid-cols-3` | 2 col |
+
+Use **container queries** (`@container` Tailwind plugin) on `<ClipGrid>` so it adapts to panel width. Provide fallback media queries for browsers/electron versions without CQ support.
+
+---
+
+## 15. Error Codes (`src/shared/errors.ts`)
+
+```ts
+export type ErrorCode =
+  // Source
+  | 'E_FILE_NOT_FOUND'
+  | 'E_FILE_UNREADABLE'
+  | 'E_FILE_EMPTY'
+  | 'E_NO_VIDEO_STREAM'
+  | 'E_UNSUPPORTED_FORMAT'
+  | 'E_FILE_REMOVED_MIDJOB'
+  // YouTube
+  | 'E_YT_PRIVATE'
+  | 'E_YT_AGERESTRICTED'
+  | 'E_YT_GEOBLOCKED'
+  | 'E_YT_UNAVAILABLE'
+  | 'E_YT_NETWORK'
+  // Binaries
+  | 'E_BIN_MISSING'
+  // Media
+  | 'E_FFMPEG_FAILED'
+  | 'E_DISK_FULL'
+  // Whisper
+  | 'E_MODEL_MISSING'
+  | 'E_WHISPER_FAILED'
+  // Ollama
+  | 'E_OLLAMA_OFFLINE'
+  | 'E_OLLAMA_NO_MODEL'
+  | 'E_OLLAMA_OOM'
+  | 'E_OLLAMA_BAD_JSON'
+  | 'E_NO_CLIPS_FOUND'
+  // Job
+  | 'E_JOB_IN_PROGRESS'
+  | 'E_CANCELLED'
+  | 'E_INVALID_PAYLOAD'
+  | 'E_INVALID_SETTINGS'
+  // System
+  | 'E_NO_GPU_BUT_GPU_REQUESTED'   // → fallback to CPU, warn only
+  | 'E_UNKNOWN';
+
+export const ERROR_MESSAGES: Record<ErrorCode, string> = {
+  E_FILE_NOT_FOUND: 'File not found — was it moved or is the drive disconnected?',
+  E_FILE_UNREADABLE: "Can't read this file — check permissions.",
+  E_FILE_EMPTY: 'The file is empty.',
+  E_NO_VIDEO_STREAM: 'This file has no readable video stream.',
+  E_UNSUPPORTED_FORMAT: 'This file format is not supported.',
+  E_FILE_REMOVED_MIDJOB: 'The source file became unavailable mid-job.',
+  E_YT_PRIVATE: 'This video is private.',
+  E_YT_AGERESTRICTED: 'This video is age-restricted.',
+  E_YT_GEOBLOCKED: 'This video is not available in your region.',
+  E_YT_UNAVAILABLE: 'This YouTube video is unavailable.',
+  E_YT_NETWORK: 'Network error talking to YouTube.',
+  E_BIN_MISSING: 'A required binary is missing. Reinstall Cuttiko.',
+  E_FFMPEG_FAILED: 'Media processing failed.',
+  E_DISK_FULL: 'Not enough disk space.',
+  E_MODEL_MISSING: 'The selected AI model is not installed.',
+  E_WHISPER_FAILED: 'Transcription failed.',
+  E_OLLAMA_OFFLINE: 'Ollama is not running. Open Settings to start it.',
+  E_OLLAMA_NO_MODEL: 'The selected LLM model is not pulled yet. Open Settings → Models.',
+  E_OLLAMA_OOM: 'The LLM ran out of memory. Try a smaller model or CPU mode.',
+  E_OLLAMA_BAD_JSON: 'The LLM returned malformed output. Try again.',
+  E_NO_CLIPS_FOUND: 'No qualifying clips were found. Try looser settings.',
+  E_JOB_IN_PROGRESS: 'Another job is already running.',
+  E_CANCELLED: 'Cancelled.',
+  E_INVALID_PAYLOAD: 'Internal error: invalid request.',
+  E_INVALID_SETTINGS: 'Settings are invalid — check min/max durations.',
+  E_NO_GPU_BUT_GPU_REQUESTED: 'No GPU detected — falling back to CPU.',
+  E_UNKNOWN: 'Something went wrong.',
+};
+```
+
+Every place that throws must throw a `CuttikoError extends Error` carrying a `code: ErrorCode` and optional `debug?: string`. Export `class CuttikoError` from `shared/errors.ts`. Provide `toJobError(e, phase): JobError`.
+
+---
+
+## 16. `worklog.md` Format (REQUIRED)
+
+Create `worklog.md` at repo root **before writing any code**. Append an entry **after every task** — a task is one of the phases in §17 subdivided into logically scoped units (typically one file or one small feature). Do not batch updates.
+
+Each entry has this exact structure (append-only, newest at bottom):
+
+```markdown
+## <YYYY-MM-DD HH:MM> — <task title>
+
+**Phase:** <phase number and name from §17>
+
+**Goal:** <one sentence>
+
+**Actions:**
+- <bullet list of concrete actions: "Created file X", "Wired channel Y", "Added handler Z">
+- Include file paths and channel names verbatim.
+
+**Files created:**
+- `src/main/services/foo.ts`
+
+**Files modified:**
+- `src/main/ipc/register.ts` (added handler for `foo:bar`)
+
+**Public API changes:**
+- Added `FooService.bar(x: number): Promise<void>` — signature noted for downstream tasks.
+
+**Decisions:**
+- <Any deviation from prompt or design decision, with rationale. Must log here before doing it.>
+
+**Known issues / blockers:**
+- <If any. "None" is fine.>
+
+**Next:**
+- <The next task in the phase.>
+```
+
+**Rules:**
+- Every task entry must list files. Zero-file changes are not allowed.
+- Every decision that changes a spec'd interface gets its own `Decision:` bullet.
+- If a task runs longer than expected, add a `Note:` line explaining.
+- The human reviewer will read this file end-to-end. Write for them, not for yourself.
+
+---
+
+## 17. Build Order (Phases)
+
+Execute strictly in this order. **Do not start a phase until the previous one builds and lints clean.**
+
+### Phase 0 — Scaffold
+- Initialize `electron-vite` project with React + TS template.
+- Configure `electron-builder.yml` for Win/macOS/Linux targets with `asarUnpack: ["resources/binaries/**"]`.
+- Add all dependencies from §2.
+- Set up `tsconfig.json` (base), `tsconfig.node.json`, `tsconfig.web.json`.
+- Create `src/shared/` with `types.ts`, `ipc.ts`, `errors.ts`, `presets.ts`, `constants.ts` — **populate fully** per §5, §7, §15. These are contracts; finish them before touching main.
+- Create `src/main/`, `src/renderer/` skeletons.
+- Create `worklog.md` and write the "Phase 0 — Scaffold" entry.
+
+**Definition of done:** `npm run dev` opens a blank window with no console errors.
+
+### Phase 1 — Main skeleton + IPC
+- Implement `logger.ts`, `store.ts`, `bins.ts`, `gpu.ts`.
+- Implement `main.ts` with the bootstrap sequence (§6.1) and `before-quit`.
+- Implement `preload.ts` with **all** methods from §6.2 — implemented as real `ipcRenderer.invoke` calls (even for channels that aren't handled yet — they'll reject with "No handler registered"; that's fine, renderer will catch).
+- Implement `ipc/register.ts` with **all** channels from §7 wired to placeholder services that throw `E_UNKNOWN` — but the shape (handler registration, validation) must be real.
+- Implement `system:info`, `system:logsPath`, `system:isFirstRun`, `system:markOnboarded`, `system:appVersion`, `settings:get`, `settings:update`, `source:pickFile` for real (simple).
+- Protocol: register `cuttiko://` handler with an empty allowlist — respond 404 to everything for now.
+
+**DoD:** `dev` boots, `window.cuttiko.getAppVersion()` from a dev-console eval returns a version string.
+
+### Phase 2 — Source + metadata
+- Implement `source.ts`, `ytdlp.dumpJson`, `ffmpeg.probe`.
+- Implement `source:inspect` and `source:inspectYoutube` channels.
+- Renderer: build `AppShell`, `Sidebar`, `TitleBar`, `StatusPill`, router with all 4 routes (Home / Processing / Results / Settings). Render skeleton content on each.
+- Renderer: build `<UrlInput>` and `<DropZone>` fully connected to those channels.
+- Renderer: build `<VideoCard>` and wire it to appear when a source resolves.
+
+**DoD:** Pasting a YT URL shows the video card with real metadata. Dropping a local MP4 shows the video card.
+
+### Phase 3 — Clip settings + Home
+- Renderer: build `<ClipSettingsPanel>` per §11 (presets, sliders, radio, select).
+- Wire `settings:update` persistence; hydration via `settings:get` on app boot.
+- Home screen "Clip it" button enabled/disabled correctly.
+
+**DoD:** Changing settings persists across app restart. Button state correct.
+
+### Phase 4 — Download + extract (main only)
+- Implement `ytdlp.download` with progress + abort.
+- Implement `ffmpeg.extractAudio` with `-progress pipe:1` parsing.
+- Implement `jobManager.startJob` covering phases up through `extract`. Emit `clip:progress`. On success → emit a **placeholder** complete with zero clips (so the UI can transition to Results — but Results screen guards against zero clips and shows a "not implemented yet" card if the phase-5 check fails).
+
+**DoD:** Clicking "Clip it" downloads + extracts, progress updates reach the renderer, cancelled jobs clean up temp files.
+
+### Phase 5 — Whisper
+- Implement `whisper.ts`, `workers/transcribe.worker.ts`, `models.ts` (whisper-only).
+- Implement `models:list`, `models:pull`, `models:delete`, `models:progress`.
+- Settings screen `<Models>` section functional for whisper models.
+- Transcription progress flows through to `clip:progress`.
+
+**DoD:** Transcript JSON is written to `{tempDir}/transcript.json` after the job; progress bar animates.
+
+### Phase 6 — Ollama + analysis
+- Implement `ollama.ts` fully (§6.10) including bundled mode.
+- Implement `ollama:*` channels.
+- Implement `analyze` with prompt, retry, post-filter.
+- Implement `ffmpeg.cutClip` + SRT generation + thumbnail extraction.
+- `jobManager` now emits `clip:complete` with real clips.
+- Register every clip path in protocol allowlist.
+
+**DoD:** Results screen shows clip cards with real clips that play inline.
+
+### Phase 7 — Results + Export
+- Build `<ResultsScreen>`, `<ClipGrid>`, `<ClipCard>`, `<ClipPreview>`, `<TrimSheet>` (basic version per §11).
+- Build `<ExportDialog>` fully.
+- Implement `export:one`, `export:all`, `export:chooseFolder`, `export:reveal`.
+- Implement `ffmpeg.cutClipReencode` for vertical + burn-in.
+- Implement SRT generation as standalone file for `captions: 'srt' | 'both'`.
+
+**DoD:** User can export a clip in all 4 caption modes × 2 aspects. Files exist and play.
+
+### Phase 8 — Onboarding + Settings polish
+- Build `<OnboardingScreen>` with all 4 steps.
+- Build `<SettingsScreen>` fully with all six sections.
+- Build `<StatusPill>` click behavior, sidebar navigation.
+- Implement `ollama:mode:set`, `ollama:restart`.
+
+**DoD:** Fresh install → onboarding → download models → land on Home, all functional. Settings changes persist.
+
+### Phase 9 — Polish, error handling, cancel
+- Sweep every user-visible path to check the code is mapped (§15) and the message is shown via sonner.
+- Implement `clip:cancel` end-to-end (kill processes, cleanup).
+- Implement throttle on `clip:progress` (§6.11).
+- Implement `before-quit` kill-all.
+- Implement `system:copyDiagnostics`.
+- Verify drag-drop overlay, keyboard shortcuts (`⌘V` in URL input, `Enter` to submit, `Esc` to close dialogs).
+
+**DoD:** Cancel during every phase returns Home cleanly. No orphan temp dirs after quit.
+
+### Phase 10 — Packaging
+- Add `electron-builder.yml` targets: `nsis` (Win), `dmg` (macOS), `AppImage` (Linux).
+- Verify `asarUnpack` for binaries; verify `bins.resolve()` works when packaged.
+- Add `resources/binaries/<platform>` placeholders + `README` explaining how to drop real binaries.
+- Add a `scripts/fetch-binaries.ts` helper that downloads yt-dlp + ffmpeg for the current platform into `resources/binaries/<platform>` (agent may write this; it uses `https`).
+
+**DoD:** `npm run build:win|mac|linux` produces an installer that boots with the correct binaries.
+
+---
+
+## 18. Testing Requirements
+
+Not exhaustive — but required:
+
+- **Unit tests (vitest)** for:
+  - `analyze` post-filter logic (`ollama.ts`) — feed it malformed / out-of-range / overlapping segments, assert filtered output.
+  - `ffmpegEscapePath` — colons, backslashes, spaces.
+  - `format.ts` (`durationLabel`, `bytesHuman`, `secondsToSrtTimestamp`).
+  - `source.inspect` error codes — mock `fs.stat` and `ffprobe`.
+- **Integration test** for `jobManager.startJob` with mocked services — asserts phases emitted in order, that cancel aborts, that cleanup removes temp.
+- Place under `src/**/*.test.ts`. Add `npm run test` script.
+
+---
+
+## 19. Definition of Done
+
+Before declaring the build complete:
+
+- [ ] Every channel in §7 has a handler in `ipc/register.ts` and a wrapper in `preload.ts`.
+- [ ] Every error code in §15 is reachable from at least one path and shown to the user somewhere.
+- [ ] Every screen in §10 renders in all states: loading, empty, populated, error.
+- [ ] Every binary is invoked via `spawn` (grep for `exec(` — must be empty).
+- [ ] `before-quit` kills every child and cleans every temp dir.
+- [ ] `worklog.md` has an entry per task across all 10 phases, in order.
+- [ ] `npm run build` succeeds for the current platform.
+- [ ] App boots on the target platform, completes an end-to-end job on a short video, exports a clip.
+- [ ] No `console.log` in main process (use `logger.*`); no `console.log` in renderer except in dev-only debug paths.
+- [ ] No `// TODO` or placeholder strings in source (grep for `TODO`, `FIXME`, `XXX`, `placeholder`).
+
+---
+
+## 20. Human Review Contract
+
+After completing each phase:
+
+1. Append the final phase entry to `worklog.md` summarizing the phase outcome, files touched, decisions, and known gaps.
+2. Stop and wait for human review. **Do not proceed to the next phase without explicit go-ahead.**
+3. The human will provide the worklog back for review; expect targeted change requests — treat them as tasks and log each.
+
+If at any point you need to deviate from this prompt, log a `Decision:` bullet in `worklog.md` **before** implementing the deviation, and mention it in your phase summary.
+
+---
+
+**End of prompt.**
