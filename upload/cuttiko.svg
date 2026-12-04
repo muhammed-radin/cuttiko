@@ -1,0 +1,132 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 500 500" width="500" height="500" role="img" aria-label="Cute Clipping App Icon Logo">
+  <defs>
+    
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FF758F" />
+      <stop offset="50%" stop-color="#C056A2" />
+      <stop offset="100%" stop-color="#6C63FF" />
+    </linearGradient>
+
+    
+    <linearGradient id="cardGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="100%" stop-color="#F2ECFF" />
+    </linearGradient>
+    <linearGradient id="cornerGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="100%" stop-color="#FFE5EC" />
+    </linearGradient>
+
+    
+    <linearGradient id="trimGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#FF5C8A" />
+      <stop offset="100%" stop-color="#B565D8" />
+    </linearGradient>
+
+    
+    <linearGradient id="bladeFront" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="100%" stop-color="#DCE4F2" />
+    </linearGradient>
+    <linearGradient id="bladeBack" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#E2E8F5" />
+      <stop offset="100%" stop-color="#B8C4DC" />
+    </linearGradient>
+
+    
+    <linearGradient id="handleMint" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#5EFCE8" />
+      <stop offset="100%" stop-color="#28C76F" />
+    </linearGradient>
+    <linearGradient id="handleGold" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFE259" />
+      <stop offset="100%" stop-color="#FFA751" />
+    </linearGradient>
+
+    
+    <filter id="cardShadow" x="-20%" y="-20%" width="145%" height="145%">
+      <feDropShadow dx="0" dy="14" stdDeviation="13" flood-color="#2B194D" flood-opacity="0.25" />
+    </filter>
+    <filter id="scissorShadow" x="-25%" y="-25%" width="150%" height="150%">
+      <feDropShadow dx="0" dy="8" stdDeviation="8" flood-color="#2B194D" flood-opacity="0.24" />
+    </filter>
+
+    
+    <clipPath id="squircleClip">
+      <rect x="26" y="26" width="448" height="448" rx="110" />
+    </clipPath>
+
+    
+    <clipPath id="mainCardClip">
+      <polygon points="-150,-150 -32,-150 150,32 150,150 -150,150" />
+    </clipPath>
+    <clipPath id="snippedCornerClip">
+      <polygon points="-32,-150 150,-150 150,32" />
+    </clipPath>
+  </defs>
+
+  
+  <g clip-path="url(#squircleClip)">
+    <rect x="26" y="26" width="448" height="448" rx="110" fill="url(#bgGrad)" />
+    
+    <circle cx="108" cy="108" r="140" fill="#FFB3C6" opacity="0.28" />
+    <circle cx="412" cy="402" r="160" fill="#4EA8DE" opacity="0.22" />
+  </g>
+
+  
+  <rect x="28" y="28" width="444" height="444" rx="108" fill="none" stroke="#FFFFFF" stroke-opacity="0.34" stroke-width="4" />
+
+  
+  <g transform="translate(236, 270) rotate(-6)">
+
+    
+    <g clip-path="url(#mainCardClip)" filter="url(#cardShadow)">
+      <rect x="-112" y="-94" width="224" height="188" rx="40" fill="url(#cardGrad)" />
+
+      
+      <circle cx="-12" cy="-10" r="44" fill="#FFE5EC" />
+      
+      <path d="M -23 -26 L 8 -10 L -23 6 Z" fill="#FF4D6D" stroke="#FF4D6D" stroke-width="5" stroke-linejoin="round" />
+
+      
+      <rect x="-78" y="52" width="156" height="16" rx="8" fill="#E6DEFF" />
+      <rect x="-52" y="52" width="96" height="16" rx="8" fill="url(#trimGrad)" />
+      
+      <rect x="-56" y="48" width="9" height="24" rx="4.5" fill="#28C76F" stroke="#FFFFFF" stroke-width="2" />
+      <rect x="40" y="48" width="9" height="24" rx="4.5" fill="#FFA751" stroke="#FFFFFF" stroke-width="2" />
+    </g>
+
+    
+    <g transform="translate(18, -18)" filter="url(#cardShadow)">
+      <g clip-path="url(#snippedCornerClip)">
+        <rect x="-112" y="-94" width="224" height="188" rx="40" fill="url(#cornerGrad)" />
+      </g>
+    </g>
+
+    
+    <line x1="18" y1="-118" x2="133" y2="0" stroke="#FAFAFA" stroke-width="4.5" stroke-dasharray="5 8" stroke-linecap="round" />
+
+    
+    <g transform="translate(18, -118) rotate(45)" filter="url(#scissorShadow)">
+      
+      <path d="M -4 -2 L 66 -15 C 78 -17 81 -6 70 -2 L -2 5 Z" fill="url(#bladeBack)" />
+      
+      <path d="M -4 2 L 66 15 C 78 17 81 6 70 2 L -2 -5 Z" fill="url(#bladeFront)" />
+
+      
+      <circle cx="-32" cy="-24" r="23" fill="none" stroke="url(#handleMint)" stroke-width="13.5" />
+      
+      <circle cx="-32" cy="24" r="23" fill="none" stroke="url(#handleGold)" stroke-width="13.5" />
+
+      
+      <circle cx="0" cy="0" r="8.5" fill="#FF4D6D" stroke="#FFFFFF" stroke-width="3" />
+    </g>
+  </g>
+
+  
+  <path d="M 96 154 Q 104 154 104 144 Q 104 154 114 154 Q 104 154 104 164 Q 104 154 96 154 Z" fill="#FFF3B0" />
+  <path d="M 392 276 Q 400 276 400 266 Q 400 276 410 276 Q 400 276 400 286 Q 400 276 392 276 Z" fill="#FFFFFF" opacity="0.92" />
+  <path d="M 358 104 Q 363 104 363 98 Q 363 104 369 104 Q 363 104 363 110 Q 363 104 358 104 Z" fill="#FFF3B0" />
+  <circle cx="116" cy="378" r="5.5" fill="#FFE5EC" opacity="0.88" />
+  <circle cx="378" cy="382" r="5" fill="#FFF3B0" opacity="0.9" />
+</svg>

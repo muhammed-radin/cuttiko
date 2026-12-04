@@ -37,6 +37,8 @@ export type ErrorCode =
   | 'E_NO_CLIPS_FOUND'
   // Job
   | 'E_JOB_IN_PROGRESS'
+  | 'E_JOB_INTERRUPTED'
+  | 'E_JOB_NOT_RESUMABLE'
   | 'E_CANCELLED'
   | 'E_INVALID_PAYLOAD'
   | 'E_INVALID_SETTINGS'
@@ -76,6 +78,8 @@ export const ERROR_MESSAGES: Record<ErrorCode, string> = {
   E_OLLAMA_BAD_JSON: 'The LLM returned malformed output. Try again.',
   E_NO_CLIPS_FOUND: 'No qualifying clips were found. Try looser settings.',
   E_JOB_IN_PROGRESS: 'Another job is already running.',
+  E_JOB_INTERRUPTED: 'The previous run was interrupted before it finished.',
+  E_JOB_NOT_RESUMABLE: 'This job cannot be resumed — start a new clip instead.',
   E_CANCELLED: 'Cancelled.',
   E_INVALID_PAYLOAD: 'Internal error: invalid request.',
   E_INVALID_SETTINGS: 'Settings are invalid — check min/max durations.',

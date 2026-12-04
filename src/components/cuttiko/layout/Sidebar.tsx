@@ -1,11 +1,12 @@
 /**
  * Sidebar: main navigation (Home, Setup, Processing, Results, Settings).
- * Two renderings share one nav source: a collapsible icon-first desktop
- * rail (hidden md:flex, `w-14` when collapsed, `lg:w-56` when expanded) and
- * a mobile Sheet (side="left") exposed as `MobileNav` for the TitleBar
- * hamburger. Live badges: Processing spins while a job runs or failed,
- * Setup pulses during an install, Results shows the clip count when a job
- * completed.
+ * Two renderings share one nav source: a collapsible desktop rail
+ * (hidden md:flex — `w-14` icon rail when collapsed, `md:w-60` full nav
+ * when expanded, labels visible at every expanded width) and a mobile
+ * Sheet (side="left") exposed as `MobileNav` for the TitleBar hamburger.
+ * Live badges: Processing spins while a job runs or failed, Setup pulses
+ * during an install, Results shows the clip count when a job completed;
+ * collapsed rail items show a dot badge + tooltip instead.
  *
  * Exports: Sidebar, MobileNav.
  */
@@ -42,7 +43,7 @@ type NavKey = (typeof NAV_ITEMS)[number]['key'];
  */
 function useNavState(): {
   badge: (key: NavKey) => string | number | null;
-  jobStatus: 'idle' | 'running' | 'complete' | 'error' | 'cancelled';
+  jobStatus: 'idle' | 'running' | 'complete' | 'error' | 'cancelled' | 'interrupted';
   installRunning: boolean;
 } {
   const jobStatus = useJobStore((s) => s.status);
@@ -50,7 +51,8 @@ function useNavState(): {
   const installRunning = useSetupStore((s) => s.task?.status === 'running');
 
   const badge = (key: NavKey): string | number | null => {
-    if (key === 'processing' && (jobStatus === 'running' || jobStatus === 'error')) return '';
+    if (key === 'processing' && (jobStatus === 'running' || jobStatus === 'error' || jobStatus === 'interrupted'))
+      return '';
     if (key === 'results' && jobStatus === 'complete' && clipsCount > 0) return clipsCount;
     return null;
   };
@@ -66,16 +68,12 @@ interface NavItemButtonProps {
   active: boolean;
   /** Live badge value (null = none). */
   badge: string | number | null;
-  /** Render the label (false = icon-only, centered). */
+  /** Render the label (false = icon-only, centered, with dot badge). */
   showLabel: boolean;
   /** Navigate handler. */
   onSelect: () => void;
   /** Extra icon classes (spin/pulse live states). */
   iconClassName?: string;
-  /** Extra label classes (e.g. hidden until lg on the desktop rail). */
-  labelClassName?: string;
-  /** Extra badge classes (e.g. hidden until lg on the desktop rail). */
-  badgeClassName?: string;
   /** Wrap in a Tooltip (used when the label is hidden on the rail). */
   tooltip?: boolean;
 }
@@ -88,8 +86,6 @@ function NavItemButton({
   showLabel,
   onSelect,
   iconClassName,
-  labelClassName,
-  badgeClassName,
   tooltip = false,
 }: NavItemButtonProps): React.ReactElement {
   const { key, label, icon: Icon } = item;
@@ -100,25 +96,36 @@ function NavItemButton({
       variant="ghost"
       onClick={onSelect}
       aria-current={active ? 'page' : undefined}
+      title={showLabel ? undefined : label}
       className={cn(
-        'h-10 w-full justify-start gap-2.5 px-2.5 text-sm font-medium',
-        !showLabel && 'justify-center px-0',
-        active ? 'bg-accent text-accent-foreground' : 'text-muted-foreground',
+        'relative h-10 w-full overflow-hidden text-sm font-medium',
+        showLabel ? 'justify-start gap-3 px-2.5' : 'justify-center px-0',
+        active ? 'bg-accent text-accent-foreground' : 'text-muted-foreground hover:text-foreground',
       )}
     >
       <Icon className={cn('size-4 shrink-0', iconClassName)} aria-hidden="true" />
-      {showLabel ? <span className={cn('truncate', labelClassName)}>{label}</span> : null}
-      {showLabel && badge !== null ? (
-        <Badge className={cn('ml-auto rounded-full px-1.5 text-[10px]', badgeClassName)}>{badge || '•'}</Badge>
+      {showLabel ? (
+        <>
+          <span className="whitespace-nowrap">{label}</span>
+          {badge !== null ? (
+            <Badge className="ml-auto shrink-0 rounded-full px-1.5 text-[10px]">{badge || '•'}</Badge>
+          ) : null}
+        </>
+      ) : badge !== null ? (
+        <span
+          className="absolute right-2 top-2 size-1.5 rounded-full bg-primary"
+          aria-hidden="true"
+        />
       ) : null}
     </Button>
   );
 
   if (tooltip && !showLabel) {
+    const hint = badge !== null && typeof badge === 'number' ? `${label} (${badge})` : label;
     return (
       <Tooltip>
         <TooltipTrigger asChild>{node}</TooltipTrigger>
-        <TooltipContent side="right">{label}</TooltipContent>
+        <TooltipContent side="right">{hint}</TooltipContent>
       </Tooltip>
     );
   }
@@ -138,12 +145,12 @@ export function Sidebar(): React.ReactElement {
   return (
     <aside
       className={cn(
-        'hidden h-full shrink-0 flex-col border-r border-sidebar-border bg-sidebar text-sidebar-foreground transition-[width] duration-200 md:flex',
-        collapsed ? 'w-14' : 'w-14 lg:w-56',
+        'hidden h-full shrink-0 flex-col overflow-hidden border-r border-sidebar-border bg-sidebar text-sidebar-foreground transition-[width] duration-200 md:flex',
+        collapsed ? 'w-14' : 'w-14 md:w-60',
       )}
       aria-label="Main navigation"
     >
-      <nav className="scrollbar-thin flex-1 space-y-1 overflow-y-auto p-3">
+      <nav className="scrollbar-thin flex-1 space-y-1 overflow-x-hidden overflow-y-auto px-2 py-3">
         {NAV_ITEMS.map((item) => (
           <NavItemButton
             key={item.key}
@@ -151,8 +158,6 @@ export function Sidebar(): React.ReactElement {
             active={screen === item.key}
             badge={badge(item.key)}
             showLabel={!collapsed}
-            labelClassName="hidden lg:inline"
-            badgeClassName="hidden lg:inline-flex"
             tooltip
             iconClassName={cn(
               item.key === 'processing' && jobStatus === 'running' && 'animate-spin text-primary',
@@ -162,23 +167,25 @@ export function Sidebar(): React.ReactElement {
           />
         ))}
       </nav>
-      <div className="border-t border-sidebar-border p-3">
+      <div className="border-t border-sidebar-border px-2 py-3">
         <Button
           type="button"
           variant="ghost"
           onClick={toggle}
           aria-label={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
           className={cn(
-            'h-9 w-full text-xs text-muted-foreground',
-            collapsed ? 'justify-center px-0' : 'justify-start gap-2.5 px-2.5',
+            'h-9 w-full overflow-hidden text-xs text-muted-foreground',
+            collapsed ? 'justify-center px-0' : 'justify-start gap-3 px-2.5',
           )}
         >
           {collapsed ? (
-            <PanelLeftOpen className="size-3.5 shrink-0" aria-hidden="true" />
+            <PanelLeftOpen className="size-4 shrink-0" aria-hidden="true" />
           ) : (
-            <PanelLeftClose className="size-3.5 shrink-0" aria-hidden="true" />
+            <>
+              <PanelLeftClose className="size-4 shrink-0" aria-hidden="true" />
+              <span className="whitespace-nowrap">Collapse</span>
+            </>
           )}
-          {!collapsed && <span className="hidden lg:inline">Collapse</span>}
         </Button>
       </div>
     </aside>
@@ -216,11 +223,11 @@ export function MobileNav(): React.ReactElement {
       </SheetTrigger>
       <SheetContent side="left" className="w-72 gap-0 p-0">
         <SheetHeader className="p-4 pb-3">
-          <SheetTitle className="text-base">Cuttiko</SheetTitle>
+          <SheetTitle className="font-display text-lg tracking-wide">Cuttiko</SheetTitle>
           <SheetDescription>AI clip finder</SheetDescription>
         </SheetHeader>
         <Separator />
-        <nav aria-label="Main navigation" className="flex-1 space-y-1 overflow-y-auto p-3">
+        <nav aria-label="Main navigation" className="flex-1 space-y-1 overflow-y-auto px-2 py-3">
           {NAV_ITEMS.map((item) => (
             <NavItemButton
               key={item.key}

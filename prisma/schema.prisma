@@ -37,6 +37,7 @@ model Job {
   metaJson       String?
   transcriptJson String?
   settingsJson   String?
+  candidatesJson String?
   errorJson      String?
   startedAt      DateTime
   updatedAt      DateTime

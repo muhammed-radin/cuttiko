@@ -10,13 +10,13 @@
 'use client';
 
 import * as React from 'react';
+import Image from 'next/image';
 import {
   Captions,
   Check,
   Crop,
   Loader2,
   RefreshCw,
-  Scissors,
   TriangleAlert,
   Wand2,
   Wrench,
@@ -175,11 +175,16 @@ export function OnboardingScreen(): React.ReactElement {
         {/* ── Step 0 · Welcome ──────────────────────────────────── */}
         {step === 0 && (
           <div className="flex flex-col items-center gap-6 text-center">
-            <span className="grid h-10 w-10 place-items-center rounded-lg bg-primary text-primary-foreground">
-              <Scissors className="h-5 w-5" aria-hidden />
-            </span>
+            <Image
+              src="/cuttiko.png"
+              alt="Cuttiko logo"
+              width={48}
+              height={48}
+              priority
+              className="h-12 w-12 rounded-xl"
+            />
             <div className="flex flex-col gap-2">
-              <h1 className="text-2xl font-semibold tracking-tight sm:text-3xl">Meet Cuttiko</h1>
+              <h1 className="font-display text-2xl tracking-wide sm:text-3xl">Meet Cuttiko</h1>
               <p className="text-sm text-muted-foreground sm:text-base">
                 Turn long videos into ready-to-post clips — 100% on your machine. whisper.cpp
                 transcribes, your local Ollama picks the highlights, ffmpeg cuts. No cloud, no accounts.
@@ -349,10 +354,14 @@ export function OnboardingScreen(): React.ReactElement {
         {/* ── Step 3 · Ready ────────────────────────────────────── */}
         {step === 3 && (
           <div className="flex flex-col items-center gap-6 text-center">
-            <span className="grid h-10 w-10 place-items-center rounded-lg bg-primary text-primary-foreground">
-              <Scissors className="h-5 w-5" aria-hidden />
-            </span>
-            <h2 className="text-2xl font-semibold tracking-tight">You&apos;re all set</h2>
+            <Image
+              src="/cuttiko.png"
+              alt="Cuttiko logo"
+              width={48}
+              height={48}
+              className="h-12 w-12 rounded-xl"
+            />
+            <h2 className="font-display text-2xl tracking-wide">You&apos;re all set</h2>
             <p className="max-w-md text-sm text-muted-foreground sm:text-base">
               {enginesReady
                 ? 'Cuttiko will run everything locally: whisper.cpp transcribes, your Ollama picks highlights, ffmpeg cuts.'

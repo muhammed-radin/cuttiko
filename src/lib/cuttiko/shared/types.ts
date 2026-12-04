@@ -320,7 +320,7 @@ export interface SystemInfo {
 /** Current job snapshot returned by GET /api/job/[jobId] and /api/job/latest. */
 export interface JobSnapshot {
   jobId: string;
-  status: 'running' | 'complete' | 'error' | 'cancelled';
+  status: 'running' | 'complete' | 'error' | 'cancelled' | 'interrupted';
   phase: Phase;
   percent: number;
   phasePercent: number | null;

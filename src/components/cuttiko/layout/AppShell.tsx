@@ -54,7 +54,12 @@ export function AppShell(): React.ReactElement {
       // Resume into a job that was running before reload, or its results —
       // but NEVER skip onboarding for a fresh user.
       if (snapshot && useAppStore.getState().onboarded) {
-        if (snapshot.status === 'running' || snapshot.status === 'error') navigate('processing');
+        if (
+          snapshot.status === 'running' ||
+          snapshot.status === 'error' ||
+          snapshot.status === 'interrupted'
+        )
+          navigate('processing');
         else if (snapshot.status === 'complete' && snapshot.clips.length > 0) navigate('results');
       }
     });

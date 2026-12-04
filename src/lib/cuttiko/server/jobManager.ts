@@ -12,7 +12,7 @@ import fs from 'fs';
 import path from 'path';
 import { db } from '@/lib/db';
 import { CuttikoError, toJobError } from '../shared/errors';
-import { PHASE_WEIGHTS } from '../shared/constants';
+import { PHASE_WEIGHTS, UPLOADS_DIR, ALLOWED_VIDEO_EXTENSIONS } from '../shared/constants';
 import { ProgressThrottle, emitEvent } from './emitter';
 import { logger } from './logger';
 import { jobDir, ensureWorkspace, safeRemove } from './paths';
@@ -32,10 +32,44 @@ import type {
   JobProgress,
   JobSnapshot,
   Phase,
+  RawClipSegment,
   Source,
   Transcript,
   VideoMeta,
 } from '../shared/types';
+
+/**
+ * Restored artifacts for a resumed job. Every field that is present lets the
+ * pipeline skip the corresponding phase safely (checkpoint semantics); absent
+ * fields re-run that phase.
+ */
+interface ResumeContext {
+  meta: VideoMeta;
+  /** Video file still available on disk (job dir for YT, uploads for local). */
+  videoPath: string;
+  /** Extracted audio.wav when it survived the interruption. */
+  audioPath: string | null;
+  transcript: Transcript | null;
+  /** Highlight candidates persisted before/at the cut phase. */
+  candidates: RawClipSegment[] | null;
+  /** Clip indexes whose MP4 already exists on disk. */
+  completedIdx: Set<number>;
+  /** Existing Clip DB rows keyed by idx (restore-without-recut source). */
+  rows: Map<
+    number,
+    {
+      id: string;
+      srtPath: string;
+      srtContent: string;
+      thumbPath: string | null;
+      title: string;
+      reason: string;
+      score: number;
+      start: number;
+      end: number;
+    }
+  >;
+}
 
 /** In-memory state for the active job (DB is the source of truth for snapshots). */
 interface ActiveJob {
@@ -50,10 +84,50 @@ interface ActiveJob {
   throttle: ProgressThrottle;
   logs: string[];
   source: Source;
+  /** Checkpoint data when this run continues an interrupted job. */
+  resume?: ResumeContext | null;
 }
 
 const g = globalThis as unknown as { __cuttikoJob?: ActiveJob | null };
 if (g.__cuttikoJob === undefined) g.__cuttikoJob = null;
+
+/**
+ * Mark jobs left `running` by a dead process as `interrupted`. A crash,
+ * power loss or server kill leaves the DB row running forever; snapshot /
+ * start / resume calls reconcile it so the UI can offer a safe resume.
+ *
+ * Runs on every call — it only touches rows whose status is 'running' and
+ * that are not the current in-memory active job, which by definition are
+ * orphans of a dead process. Cheap: one indexed query, no writes normally.
+ */
+async function sweepInterrupted(): Promise<void> {
+  try {
+    const stale = await db.job.findMany({ where: { status: 'running' } });
+    for (const row of stale) {
+      if (g.__cuttikoJob?.jobId === row.id) continue;
+      const interrupted: JobError = {
+        jobId: row.id,
+        phase: row.phase as Phase,
+        code: 'E_JOB_INTERRUPTED',
+        message: 'The app or computer was stopped before this run finished.',
+      };
+      await db.job
+        .update({
+          where: { id: row.id },
+          data: {
+            status: 'interrupted',
+            detail: 'Interrupted — ready to resume',
+            errorJson: JSON.stringify(interrupted),
+            updatedAt: new Date(),
+          },
+        })
+        .catch(() => undefined);
+      logger.warn('job marked interrupted after restart', { jobId: row.id });
+    }
+  } catch {
+    // DB may not be ready during early boot; the next call retries.
+  }
+}
 
 /**
  * Validate clip settings before accepting a job.
@@ -125,6 +199,7 @@ export const jobManager = {
    */
   async startJob(input: { source: Source; settings: ClipSettings }): Promise<{ jobId: string }> {
     if (jobManager.isRunning()) throw new CuttikoError('E_JOB_IN_PROGRESS');
+    await sweepInterrupted();
     validateSettings(input.settings);
     if (input.source.type === 'youtube' && !/^https?:\/\//.test(input.source.url)) {
       throw new CuttikoError('E_INVALID_PAYLOAD', 'source.url must be an http(s) URL');
@@ -206,7 +281,7 @@ export const jobManager = {
    *
    * @param job Active job record.
    */
-  async runPipeline(job: ActiveJob): Promise<void> {
+  async runPipeline(job: ActiveJob, resume?: ResumeContext | null): Promise<void> {
     const signal = job.abort.signal;
     const dir = jobDir(job.jobId);
     let resolved: ResolvedSource | null = null;
@@ -217,14 +292,29 @@ export const jobManager = {
 
     try {
       // ── validate
-      await jobManager.emitProgress(job, 'validate', 0, 'Validating request', runtimeLabel);
+      await jobManager.emitProgress(
+        job,
+        'validate',
+        0,
+        resume ? 'Resuming — validating saved state' : 'Validating request',
+        runtimeLabel,
+      );
       if (!signal.aborted) {
         phase = 'metadata';
-        await jobManager.emitProgress(job, 'metadata', 10, 'Resolving source', runtimeLabel);
-        resolved = await sourceService.resolve(job.source, job.jobId, signal, (p) => {
-          void jobManager.emitProgress(job, 'download', p, `Fetching video ${Math.round(p)}%`);
-        });
-        jobLog(job.jobId, `Source resolved: ${resolved.meta.title} (${resolved.meta.durationLabel})`);
+        if (resume) {
+          resolved = {
+            videoPath: resume.videoPath,
+            meta: resume.meta,
+            cleanup: async () => undefined,
+          };
+          jobLog(job.jobId, 'Resume: source video already on disk — download skipped');
+        } else {
+          await jobManager.emitProgress(job, 'metadata', 10, 'Resolving source', runtimeLabel);
+          resolved = await sourceService.resolve(job.source, job.jobId, signal, (p) => {
+            void jobManager.emitProgress(job, 'download', p, `Fetching video ${Math.round(p)}%`);
+          });
+          jobLog(job.jobId, `Source resolved: ${resolved.meta.title} (${resolved.meta.durationLabel})`);
+        }
       }
 
       // ── download progress is emitted via resolve callback; metadata complete
@@ -234,51 +324,76 @@ export const jobManager = {
         data: { title: resolved!.meta.title, metaJson: JSON.stringify(resolved!.meta), updatedAt: new Date() },
       }).catch(() => undefined);
 
-      // ── extract audio
+      // ── extract audio (restored from the checkpoint when it survived)
       phase = 'extract';
       const wavPath = path.join(dir, 'audio.wav');
-      await jobManager.emitProgress(job, 'extract', 0, 'Extracting audio track');
-      await ffmpegService.extractAudio(resolved!.videoPath, wavPath, resolved!.meta.duration, (p) => {
-        void jobManager.emitProgress(job, 'extract', p, `Extracting audio ${Math.round(p)}%`);
-      }, signal);
-      jobLog(job.jobId, 'Audio extracted (16 kHz mono WAV)');
+      const wavReady = Boolean(resume?.audioPath && fs.existsSync(resume.audioPath));
+      if (wavReady) {
+        jobLog(job.jobId, 'Resume: audio track restored from checkpoint');
+        await jobManager.emitProgress(job, 'extract', 100, 'Audio track restored');
+      } else {
+        await jobManager.emitProgress(job, 'extract', 0, 'Extracting audio track');
+        await ffmpegService.extractAudio(resolved!.videoPath, wavPath, resolved!.meta.duration, (p) => {
+          void jobManager.emitProgress(job, 'extract', p, `Extracting audio ${Math.round(p)}%`);
+        }, signal);
+        jobLog(job.jobId, 'Audio extracted (16 kHz mono WAV)');
+      }
 
-      // ── transcribe
+      // ── transcribe (skipped when the transcript survived the interruption)
       phase = 'transcribe';
-      await jobManager.emitProgress(job, 'transcribe', 0, 'Transcribing speech');
-      const transcript: Transcript = await transcribeService.transcribe({
-        wavPath,
-        workDir: dir,
-        durationSec: resolved!.meta.duration,
-        engine: job.engine,
-        signal,
-        onProgress: (p, detail) => {
-          void jobManager.emitProgress(job, 'transcribe', p, detail);
-        },
-      });
-      await fs.promises.writeFile(path.join(dir, 'transcript.json'), JSON.stringify(transcript), 'utf8');
-      jobLog(job.jobId, `Transcript ready: ${transcript.segments.length} segments in ${Math.round(transcript.elapsedMs / 1000)}s`);
-      await db.job.update({
-        where: { id: job.jobId },
-        data: { transcriptJson: JSON.stringify(transcript), updatedAt: new Date() },
-      }).catch(() => undefined);
+      const transcript: Transcript = resume?.transcript
+        ? resume.transcript
+        : await (async () => {
+            await jobManager.emitProgress(job, 'transcribe', 0, 'Transcribing speech');
+            const t = await transcribeService.transcribe({
+              wavPath,
+              workDir: dir,
+              durationSec: resolved!.meta.duration,
+              engine: job.engine,
+              signal,
+              onProgress: (p, detail) => {
+                void jobManager.emitProgress(job, 'transcribe', p, detail);
+              },
+            });
+            await fs.promises.writeFile(path.join(dir, 'transcript.json'), JSON.stringify(t), 'utf8');
+            jobLog(job.jobId, `Transcript ready: ${t.segments.length} segments in ${Math.round(t.elapsedMs / 1000)}s`);
+            await db.job.update({
+              where: { id: job.jobId },
+              data: { transcriptJson: JSON.stringify(t), updatedAt: new Date() },
+            }).catch(() => undefined);
+            return t;
+          })();
+      if (resume?.transcript) jobLog(job.jobId, 'Resume: transcript restored from checkpoint');
 
-      // ── analyze
+      // ── analyze (skipped when the highlight candidates were already saved)
       phase = 'analyze';
-      await jobManager.emitProgress(job, 'analyze', 5, 'AI is selecting highlights');
-      const candidates = await analyzeTranscript({
-        transcript,
-        settings: job.settings,
-        videoDuration: resolved!.meta.duration,
-        engine: job.engine,
-        signal,
-        onProgress: (p, detail) => {
-          void jobManager.emitProgress(job, 'analyze', p, detail);
-        },
-      });
-      jobLog(job.jobId, `AI selected ${candidates.length} highlight${candidates.length === 1 ? '' : 's'}`);
+      const candidates: RawClipSegment[] = resume?.candidates
+        ? resume.candidates
+        : await (async () => {
+            await jobManager.emitProgress(job, 'analyze', 5, 'AI is selecting highlights');
+            const picked = await analyzeTranscript({
+              transcript,
+              settings: job.settings,
+              videoDuration: resolved!.meta.duration,
+              engine: job.engine,
+              signal,
+              onProgress: (p, detail) => {
+                void jobManager.emitProgress(job, 'analyze', p, detail);
+              },
+            });
+            await db.job.update({
+              where: { id: job.jobId },
+              data: { candidatesJson: JSON.stringify(picked), updatedAt: new Date() },
+            }).catch(() => undefined);
+            return picked;
+          })();
+      if (resume?.candidates) {
+        jobLog(job.jobId, `Resume: ${candidates.length} saved highlight(s) restored — no re-analysis needed`);
+      } else {
+        jobLog(job.jobId, `AI selected ${candidates.length} highlight${candidates.length === 1 ? '' : 's'}`);
+      }
 
-      // ── cut
+      // ── cut (finished clips are restored, not re-cut)
       phase = 'cut';
       const clipsDir = path.join(dir, 'clips');
       await fs.promises.mkdir(clipsDir, { recursive: true });
@@ -287,57 +402,109 @@ export const jobManager = {
         if (signal.aborted) throw new CuttikoError('E_CANCELLED');
         const cand = candidates[i];
         const pct = (i / candidates.length) * 100;
-        await jobManager.emitProgress(job, 'cut', pct, `Cutting clip ${i + 1}/${candidates.length}`);
-
         const clipId = `c_${job.jobId}_${i}`;
         const clipPath = path.join(clipsDir, `clip_${i}.mp4`);
         const srtPath = path.join(clipsDir, `clip_${i}.srt`);
         const thumbPath = path.join(clipsDir, `clip_${i}.jpg`);
+        const saved = resume?.rows.get(i) ?? null;
+        const alreadyCut = Boolean(resume && saved && resume.completedIdx.has(i));
 
-        await ffmpegService.cutClip(resolved!.videoPath, clipPath, cand.start, cand.end, signal);
-        const srtContent = await writeSrtForClip(transcript.segments, cand.start, cand.end, srtPath);
-        let thumbId = '';
-        try {
-          await ffmpegService.extractThumbnail(resolved!.videoPath, cand.start + 1, thumbPath);
-          thumbId = registerMedia(thumbPath, `t_${clipId}`);
-        } catch {
-          thumbId = '';
-        }
-
-        const clip: Clip = {
-          id: clipId,
-          filePath: clipPath,
-          previewUrl: `/api/media/${registerMedia(clipPath, clipId)}`,
-          title: cand.title,
-          reason: cand.reason,
-          start: Math.round(cand.start * 10) / 10,
-          end: Math.round(cand.end * 10) / 10,
-          duration: Math.round((cand.end - cand.start) * 10) / 10,
-          score: Math.round(cand.score * 100) / 100,
-          srtPath,
-          srtId: registerMedia(srtPath, `s_${clipId}`),
-          thumbId,
-        };
-        clips.push(clip);
-
-        await db.clip.create({
-          data: {
-            id: clip.id,
-            jobId: job.jobId,
-            idx: i,
-            start: clip.start,
-            end: clip.end,
-            duration: clip.duration,
-            title: clip.title,
-            reason: clip.reason,
-            score: clip.score,
-            filePath: clip.filePath,
+        let clip: Clip;
+        if (alreadyCut && saved) {
+          await jobManager.emitProgress(job, 'cut', pct, `Restored clip ${i + 1}/${candidates.length}`);
+          // Repair missing sidecars and re-register media (allowlist is in-memory).
+          registerMedia(clipPath, clipId);
+          if (saved.srtContent && !fs.existsSync(srtPath)) {
+            await fs.promises.writeFile(srtPath, saved.srtContent, 'utf8').catch(() => undefined);
+          }
+          let thumbId = '';
+          if (saved.thumbPath && fs.existsSync(saved.thumbPath)) {
+            thumbId = registerMedia(saved.thumbPath, `t_${clipId}`);
+          } else {
+            try {
+              await ffmpegService.extractThumbnail(resolved!.videoPath, cand.start + 1, thumbPath);
+              thumbId = registerMedia(thumbPath, `t_${clipId}`);
+            } catch {
+              thumbId = '';
+            }
+          }
+          clip = {
+            id: saved.id,
+            filePath: clipPath,
+            previewUrl: `/api/media/${saved.id}`,
+            title: saved.title,
+            reason: saved.reason,
+            start: saved.start,
+            end: saved.end,
+            duration: Math.round((saved.end - saved.start) * 10) / 10,
+            score: saved.score,
             srtPath,
-            thumbPath: thumbPath,
-            srtContent,
-          },
-        }).catch(() => undefined);
-        jobLog(job.jobId, `Clip ${i + 1} cut: "${clip.title}" (${clip.duration}s)`);
+            srtId: registerMedia(srtPath, `s_${clipId}`),
+            thumbId,
+          };
+          jobLog(job.jobId, `Clip ${i + 1} restored from checkpoint: "${clip.title}"`);
+        } else {
+          await jobManager.emitProgress(job, 'cut', pct, `Cutting clip ${i + 1}/${candidates.length}`);
+
+          await ffmpegService.cutClip(resolved!.videoPath, clipPath, cand.start, cand.end, signal);
+          const srtContent = await writeSrtForClip(transcript.segments, cand.start, cand.end, srtPath);
+          let thumbId = '';
+          try {
+            await ffmpegService.extractThumbnail(resolved!.videoPath, cand.start + 1, thumbPath);
+            thumbId = registerMedia(thumbPath, `t_${clipId}`);
+          } catch {
+            thumbId = '';
+          }
+
+          clip = {
+            id: clipId,
+            filePath: clipPath,
+            previewUrl: `/api/media/${registerMedia(clipPath, clipId)}`,
+            title: cand.title,
+            reason: cand.reason,
+            start: Math.round(cand.start * 10) / 10,
+            end: Math.round(cand.end * 10) / 10,
+            duration: Math.round((cand.end - cand.start) * 10) / 10,
+            score: Math.round(cand.score * 100) / 100,
+            srtPath,
+            srtId: registerMedia(srtPath, `s_${clipId}`),
+            thumbId,
+          };
+
+          await db.clip.upsert({
+            where: { id: clip.id },
+            update: {
+              idx: i,
+              start: clip.start,
+              end: clip.end,
+              duration: clip.duration,
+              title: clip.title,
+              reason: clip.reason,
+              score: clip.score,
+              filePath: clip.filePath,
+              srtPath,
+              thumbPath,
+              srtContent,
+            },
+            create: {
+              id: clip.id,
+              jobId: job.jobId,
+              idx: i,
+              start: clip.start,
+              end: clip.end,
+              duration: clip.duration,
+              title: clip.title,
+              reason: clip.reason,
+              score: clip.score,
+              filePath: clip.filePath,
+              srtPath,
+              thumbPath,
+              srtContent,
+            },
+          }).catch(() => undefined);
+          jobLog(job.jobId, `Clip ${i + 1} cut: "${clip.title}" (${clip.duration}s)`);
+        }
+        clips.push(clip);
       }
 
       // ── finalize
@@ -389,6 +556,153 @@ export const jobManager = {
   },
 
   /**
+   * Safely resume an interrupted (or failed) job from its last checkpoint.
+   *
+   * Rebuilds a resume context from the database + disk: metadata, source video
+   * (job dir for YouTube, uploads dir for local), audio.wav, transcript,
+   * persisted highlight candidates and already-cut clip files. Completed work
+   * is kept; only the missing tail of the pipeline re-runs.
+   *
+   * @param jobId Job id to resume.
+   * @returns The resumed jobId.
+   * @throws CuttikoError E_JOB_IN_PROGRESS / E_JOB_NOT_RESUMABLE / E_INVALID_SETTINGS.
+   */
+  async resumeJob(jobId: string): Promise<{ jobId: string }> {
+    await sweepInterrupted();
+    if (jobManager.isRunning()) throw new CuttikoError('E_JOB_IN_PROGRESS');
+    const row = await db.job.findUnique({ where: { id: jobId }, include: { clips: true } });
+    if (!row) throw new CuttikoError('E_INVALID_PAYLOAD', `unknown job ${jobId}`);
+    if (row.status !== 'interrupted' && row.status !== 'error') {
+      throw new CuttikoError('E_JOB_NOT_RESUMABLE', `status=${row.status}`);
+    }
+
+    const persisted = await settingsService.all();
+    const settings: ClipSettings = row.settingsJson
+      ? (JSON.parse(row.settingsJson) as ClipSettings)
+      : persisted.clipSettings;
+    validateSettings(settings);
+
+    // ── rebuild artifacts from DB + disk
+    const dir = jobDir(jobId);
+    const meta = row.metaJson ? (JSON.parse(row.metaJson) as VideoMeta) : null;
+
+    // Source video: YouTube keeps it in the job dir, local in the uploads dir.
+    let videoPath: string | null = null;
+    if (row.sourceType === 'youtube') {
+      if (fs.existsSync(dir)) {
+        let best: { file: string; size: number } | null = null;
+        for (const file of fs.readdirSync(dir)) {
+          const ext = path.extname(file).toLowerCase();
+          if (!ALLOWED_VIDEO_EXTENSIONS.includes(ext as (typeof ALLOWED_VIDEO_EXTENSIONS)[number])) continue;
+          const size = fs.statSync(path.join(dir, file)).size;
+          if (!best || size > best.size) best = { file: path.join(dir, file), size };
+        }
+        if (best && best.size > 0) videoPath = best.file;
+      }
+    } else {
+      videoPath =
+        ALLOWED_VIDEO_EXTENSIONS.map((ext) => path.join(UPLOADS_DIR, `${row.sourceRef}${ext}`)).find((p) =>
+          fs.existsSync(p),
+        ) ?? null;
+    }
+
+    const transcript = row.transcriptJson ? (JSON.parse(row.transcriptJson) as Transcript) : null;
+    const candidates: RawClipSegment[] | null = row.candidatesJson
+      ? (JSON.parse(row.candidatesJson) as RawClipSegment[])
+      : null;
+
+    if (!meta || !videoPath || (candidates && !transcript)) {
+      const why = !meta ? 'metadata missing' : !videoPath ? 'source video is gone' : 'transcript missing';
+      throw new CuttikoError('E_JOB_NOT_RESUMABLE', why);
+    }
+
+    // Clip rows: existing files are checkpoints, missing ones re-cut.
+    const rows = new Map<
+      number,
+      {
+        id: string;
+        srtPath: string;
+        srtContent: string;
+        thumbPath: string | null;
+        title: string;
+        reason: string;
+        score: number;
+        start: number;
+        end: number;
+      }
+    >();
+    const completedIdx = new Set<number>();
+    for (const c of row.clips.slice().sort((a, b) => a.idx - b.idx)) {
+      let done = false;
+      try {
+        done = fs.existsSync(c.filePath) && fs.statSync(c.filePath).size > 0;
+      } catch {
+        done = false;
+      }
+      rows.set(c.idx, {
+        id: c.id,
+        srtPath: c.srtPath,
+        srtContent: c.srtContent,
+        thumbPath: c.thumbPath,
+        title: c.title,
+        reason: c.reason,
+        score: c.score,
+        start: c.start,
+        end: c.end,
+      });
+      if (done) completedIdx.add(c.idx);
+    }
+
+    const audioPath = path.join(dir, 'audio.wav');
+    const resumeCtx: ResumeContext = {
+      meta,
+      videoPath,
+      audioPath: fs.existsSync(audioPath) ? audioPath : null,
+      transcript,
+      candidates,
+      completedIdx,
+      rows,
+    };
+
+    const source: Source =
+      row.sourceType === 'youtube'
+        ? { type: 'youtube', url: row.sourceRef }
+        : { type: 'local', uploadId: row.sourceRef, fileName: row.title };
+
+    const job: ActiveJob = {
+      jobId,
+      settings,
+      engine: persisted.engines,
+      phase: 'validate',
+      startedAt: Date.now(),
+      endedAt: null,
+      cancelled: false,
+      abort: new AbortController(),
+      throttle: new ProgressThrottle(10),
+      logs: [],
+      source,
+      resume: resumeCtx,
+    };
+    g.__cuttikoJob = job;
+
+    await db.job
+      .update({
+        where: { id: jobId },
+        data: { status: 'running', detail: 'Resuming…', errorJson: null, updatedAt: new Date() },
+      })
+      .catch(() => undefined);
+    jobLog(jobId, 'Resume started — completed steps are kept');
+    logger.info('job resume started', {
+      jobId,
+      completedClips: completedIdx.size,
+      hasTranscript: Boolean(transcript),
+      hasCandidates: Boolean(candidates),
+    });
+    void jobManager.runPipeline(job, resumeCtx).catch(() => undefined);
+    return { jobId };
+  },
+
+  /**
    * Cancel the active job. Aborts the pipeline signal; the pipeline cleans up.
    *
    * @param jobId Job id to cancel (mismatch ignored).
@@ -401,18 +715,32 @@ export const jobManager = {
   },
 
   /**
-   * Abort everything (process shutdown hook).
+   * Abort everything (process shutdown hook). Keeps artifacts and marks the
+   * job interrupted so it can be resumed safely after a restart.
    */
   async killAll(): Promise<void> {
     const job = g.__cuttikoJob;
     if (!job) return;
     job.cancelled = true;
     job.abort.abort(new CuttikoError('E_CANCELLED'));
-    await safeRemove(jobDir(job.jobId));
-    await db.job.update({
-      where: { id: job.jobId },
-      data: { status: 'cancelled', updatedAt: new Date() },
-    }).catch(() => undefined);
+    const interrupted: JobError = {
+      jobId: job.jobId,
+      phase: job.phase,
+      code: 'E_JOB_INTERRUPTED',
+      message: 'Cuttiko was closed while this run was in progress.',
+    };
+    await db.job
+      .update({
+        where: { id: job.jobId },
+        data: {
+          status: 'interrupted',
+          detail: 'Interrupted — ready to resume',
+          errorJson: JSON.stringify(interrupted),
+          updatedAt: new Date(),
+        },
+      })
+      .catch(() => undefined);
+    jobLog(job.jobId, 'Interrupted by shutdown — artifacts kept for resume');
     g.__cuttikoJob = null;
   },
 
@@ -437,6 +765,7 @@ export const jobManager = {
    * @returns Snapshot or null when unknown.
    */
   async snapshot(jobId: string): Promise<JobSnapshot | null> {
+    await sweepInterrupted();
     const row = await db.job.findUnique({ where: { id: jobId }, include: { clips: true } });
     if (!row) return null;
     const job = g.__cuttikoJob;
@@ -486,6 +815,7 @@ export const jobManager = {
    * @returns Snapshot or null when no jobs exist.
    */
   async latestSnapshot(): Promise<JobSnapshot | null> {
+    await sweepInterrupted();
     const row = await db.job.findFirst({ orderBy: { startedAt: 'desc' } });
     if (!row) return null;
     return jobManager.snapshot(row.id);
@@ -546,7 +876,7 @@ export const jobManager = {
  * @returns Absolute uploads dir path.
  */
 function UPLOADS_HELPER(): string {
-  return path.join(process.cwd(), '.cuttiko', 'uploads');
+  return UPLOADS_DIR;
 }
 
 /** Event-name constants re-exported for this module's readability. */

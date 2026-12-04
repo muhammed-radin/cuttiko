@@ -14,7 +14,7 @@
 'use client';
 
 import { useEffect, useMemo, useReducer, useRef, useState } from 'react';
-import { AlertTriangle, ChevronDown, X } from 'lucide-react';
+import { AlertTriangle, ChevronDown, Play, Trash2, X } from 'lucide-react';
 import { toast } from 'sonner';
 import { useAppStore } from '@/stores/cuttiko/app';
 import { useJobStore } from '@/stores/cuttiko/job';
@@ -71,7 +71,12 @@ export function ProcessingScreen(): React.ReactElement {
   const error = useJobStore((s) => s.error);
   const logs = useJobStore((s) => s.logs);
   const cancel = useJobStore((s) => s.cancel);
+  const resume = useJobStore((s) => s.resume);
+  const dismiss = useJobStore((s) => s.dismiss);
   const reset = useJobStore((s) => s.reset);
+  const clips = useJobStore((s) => s.clips);
+  const transcript = useJobStore((s) => s.transcript);
+  const jobId = useJobStore((s) => s.jobId);
 
   const [logOpen, setLogOpen] = useState(false);
   const [debugOpen, setDebugOpen] = useState(false);
@@ -166,6 +171,14 @@ export function ProcessingScreen(): React.ReactElement {
     void cancel().then(() => navigate('home'));
   };
 
+  const handleContinue = (): void => {
+    void resume();
+  };
+
+  const handleDiscard = (): void => {
+    void dismiss().then(() => navigate('home'));
+  };
+
   return (
     <div className="mx-auto w-full max-w-3xl space-y-6">
       <header className="flex flex-col gap-3">
@@ -237,6 +250,61 @@ export function ProcessingScreen(): React.ReactElement {
         />
       </section>
 
+      {status === 'interrupted' ? (
+        <section aria-label="Interrupted job" className="flex flex-col gap-3">
+          <Alert>
+            <AlertTriangle />
+            <AlertTitle className="flex flex-wrap items-center gap-2">
+              <Badge className="bg-warning text-warning-foreground">Interrupted</Badge>
+              <span>The run stopped at {percent}% ({phase ? PHASE_LABELS[phase] : 'early stages'})</span>
+            </AlertTitle>
+            <AlertDescription className="w-full gap-2">
+              <p>
+                Cuttiko (or the computer) was closed mid-run. Safe resume keeps everything already done
+                {clips.length > 0 ? ` — ${clips.length} clip${clips.length === 1 ? '' : 's'} already cut` : ''}
+                {transcript ? ', transcript saved' : ''} — and continues the rest. This also works after a
+                sudden shutdown: relaunch Cuttiko and continue from here.
+              </p>
+            </AlertDescription>
+          </Alert>
+          <div className="flex flex-wrap gap-2">
+            <Button type="button" onClick={handleContinue} className="gap-2">
+              <Play aria-hidden="true" />
+              Continue where it left off
+            </Button>
+            <AlertDialog>
+              <AlertDialogTrigger asChild>
+                <Button
+                  type="button"
+                  variant="outline"
+                  className="border-destructive/40 text-destructive hover:bg-destructive/10 hover:text-destructive"
+                >
+                  <Trash2 aria-hidden="true" />
+                  Discard and start over
+                </Button>
+              </AlertDialogTrigger>
+              <AlertDialogContent>
+                <AlertDialogHeader>
+                  <AlertDialogTitle>Discard this run?</AlertDialogTitle>
+                  <AlertDialogDescription>
+                    All saved progress for this job is removed permanently, including clips already cut.
+                  </AlertDialogDescription>
+                </AlertDialogHeader>
+                <AlertDialogFooter>
+                  <AlertDialogCancel>Keep it</AlertDialogCancel>
+                  <AlertDialogAction
+                    className="bg-destructive text-white hover:bg-destructive/90"
+                    onClick={handleDiscard}
+                  >
+                    Discard
+                  </AlertDialogAction>
+                </AlertDialogFooter>
+              </AlertDialogContent>
+            </AlertDialog>
+          </div>
+        </section>
+      ) : null}
+
       {status === 'error' && error ? (
         <section aria-label="Job error" className="flex flex-col gap-3">
           <Alert variant="destructive">
@@ -276,6 +344,12 @@ export function ProcessingScreen(): React.ReactElement {
             <Button type="button" variant="outline" onClick={handleBackHome}>
               Back to Home
             </Button>
+            {error.phase !== 'validate' && jobId ? (
+              <Button type="button" variant="outline" onClick={handleContinue} className="gap-2">
+                <Play aria-hidden="true" />
+                Resume from checkpoint
+              </Button>
+            ) : null}
             <Button type="button" variant="outline" onClick={handleCopyDiagnostics}>
               Copy diagnostics
             </Button>

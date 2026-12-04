@@ -145,6 +145,19 @@ export const cuttikoApi = {
     });
   },
 
+  /**
+   * Safely resume an interrupted (or failed) job from its last checkpoint.
+   *
+   * @param jobId Job id.
+   */
+  async resumeJob(jobId: string): Promise<{ jobId: string }> {
+    return requestJson('/api/job/resume', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ jobId }),
+    });
+  },
+
   /** ── Export */
 
   /**

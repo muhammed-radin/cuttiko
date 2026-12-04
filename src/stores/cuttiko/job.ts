@@ -21,7 +21,7 @@ import type {
 
 /** Job state shape. */
 interface JobState {
-  status: 'idle' | 'running' | 'complete' | 'error' | 'cancelled';
+  status: 'idle' | 'running' | 'complete' | 'error' | 'cancelled' | 'interrupted';
   jobId: string | null;
   phase: Phase | null;
   percent: number;
@@ -50,6 +50,12 @@ interface JobState {
    * Cancel the active job.
    */
   cancel: () => Promise<void>;
+
+  /**
+   * Resume an interrupted (or failed) job from its last checkpoint, then
+   * auto-follow progress events like a fresh start.
+   */
+  resume: () => Promise<void>;
 
   /**
    * Reset to idle (keeps nothing).
@@ -151,6 +157,36 @@ export const useJobStore = create<JobState>((set, get) => ({
     set({ status: 'cancelled', detail: 'Cancelled' });
   },
 
+  resume: async () => {
+    const jobId = get().jobId;
+    if (!jobId) return;
+    set({
+      status: 'running',
+      phase: 'validate',
+      percent: 0,
+      phasePercent: null,
+      detail: 'Resuming — checking saved progress…',
+      error: null,
+      startedAt: Date.now(),
+      elapsedMs: 0,
+    });
+    try {
+      await cuttikoApi.resumeJob(jobId);
+      // Progress events take over from here.
+    } catch (e) {
+      const err = e as { code?: string; message?: string };
+      set({
+        status: 'error',
+        error: {
+          jobId,
+          phase: get().phase ?? 'validate',
+          code: (err.code ?? 'E_UNKNOWN') as JobError['code'],
+          message: err.message ?? 'Resume failed — start a new clip instead.',
+        },
+      });
+    }
+  },
+
   reset: () =>
     set({
       status: 'idle',
@@ -225,7 +261,9 @@ export const useJobStore = create<JobState>((set, get) => ({
       detail: p.detail,
       ...(p.runtimeLabel ? { runtimeLabel: p.runtimeLabel } : {}),
       elapsedMs: p.elapsedMs,
-      status: s.status === 'idle' || s.status === 'cancelled' || s.status === 'error' ? 'running' : s.status,
+      status: s.status === 'idle' || s.status === 'cancelled' || s.status === 'error' || s.status === 'interrupted'
+        ? 'running'
+        : s.status,
     })),
 
   _onComplete: (jobId, clips, meta, transcript) =>
