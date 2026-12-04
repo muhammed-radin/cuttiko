@@ -11,7 +11,7 @@ import fs from 'fs';
 import path from 'path';
 import { db } from '@/lib/db';
 import { CuttikoError } from '../shared/errors';
-import { EXPORTS_DIR, EVENT_NAMES } from '../shared/constants';
+import { EXPORTS_DIR, EVENT_NAMES, JOBS_DIR, UPLOADS_DIR } from '../shared/constants';
 import { ffmpegService } from './ffmpeg';
 import { registerMedia } from './allowlist';
 import { ensureWorkspace } from './paths';
@@ -41,14 +41,25 @@ function safeName(raw: string): string {
  */
 async function resolveSourcePath(jobRow: { sourceType: string; sourceRef: string; id: string }): Promise<string> {
   if (jobRow.sourceType === 'youtube') {
-    const p = path.join(process.cwd(), '.cuttiko', 'jobs', jobRow.id, 'source.mp4');
-    if (!fs.existsSync(p)) throw new CuttikoError('E_FILE_REMOVED_MIDJOB', `missing ${p}`);
-    return p;
+    // YouTube sources keep their download in the per-job dir. Honor the
+    // workspace root (CUTTIKO_DATA_DIR in the packaged desktop shell).
+    const jobDir = path.join(JOBS_DIR, jobRow.id);
+    let best: { file: string; size: number } | null = null;
+    if (fs.existsSync(jobDir)) {
+      for (const file of fs.readdirSync(jobDir)) {
+        if (!/\.(mp4|mkv|webm|mov|m4v|avi)$/i.test(file)) continue;
+        const size = fs.statSync(path.join(jobDir, file)).size;
+        if (size > 0 && (!best || size > best.size)) best = { file: path.join(jobDir, file), size };
+      }
+    }
+    if (!best) throw new CuttikoError('E_FILE_REMOVED_MIDJOB', `source download missing in ${jobDir}`);
+    return best.file;
   }
-  const uploads = path.join(process.cwd(), '.cuttiko', 'uploads');
-  const candidates = fs.readdirSync(uploads).filter((f) => f.startsWith(`${jobRow.sourceRef}.`));
+  const candidates = fs.existsSync(UPLOADS_DIR)
+    ? fs.readdirSync(UPLOADS_DIR).filter((f) => f.startsWith(`${jobRow.sourceRef}.`))
+    : [];
   if (candidates.length === 0) throw new CuttikoError('E_FILE_REMOVED_MIDJOB', `upload ${jobRow.sourceRef} is gone`);
-  return path.join(uploads, candidates[0]);
+  return path.join(UPLOADS_DIR, candidates[0]);
 }
 
 /** Export facade. */
@@ -86,16 +97,24 @@ export const exportService = {
       );
     } else {
       // Stream copy from the already-cut clip file (fast, no quality loss).
-      await fs.promises.copyFile(clipRow.filePath, outPath);
+      // If the clip file vanished (cleaned temp dir), fall back to re-cutting
+      // from the original source so exports never dead-end.
+      if (fs.existsSync(clipRow.filePath)) {
+        await fs.promises.copyFile(clipRow.filePath, outPath);
+      } else {
+        await ffmpegService.cutClip(sourcePath, outPath, clipRow.start, clipRow.end);
+      }
     }
 
     const videoId = registerMedia(outPath, `x_${clipRow.id}_v`);
 
     let srtId: string | undefined;
     if (options.captions === 'srt' || options.captions === 'both') {
-      const srtOut = path.join(EXPORTS_DIR, `${clipRow.id}_${base}.srt`);
-      await fs.promises.copyFile(clipRow.srtPath, srtOut);
-      srtId = registerMedia(srtOut, `x_${clipRow.id}_s`);
+      if (fs.existsSync(clipRow.srtPath)) {
+        const srtOut = path.join(EXPORTS_DIR, `${clipRow.id}_${base}.srt`);
+        await fs.promises.copyFile(clipRow.srtPath, srtOut);
+        srtId = registerMedia(srtOut, `x_${clipRow.id}_s`);
+      }
     }
 
     return {

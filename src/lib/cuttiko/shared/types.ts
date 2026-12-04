@@ -11,10 +11,16 @@
  * TrimRequest, ApiError.
  */
 
+/** Video quality tier requested for a YouTube download. */
+export type YtQuality = 'best' | '2160' | '1440' | '1080' | '720' | '480' | '360';
+
+/** Audio container preference for a YouTube download. */
+export type YtAudio = 'best' | 'm4a' | 'opus';
+
 /** Where the video came from. */
 export type Source =
-  | { type: 'youtube'; url: string }
-  | { type: 'local'; uploadId: string; fileName: string };
+  | { type: 'youtube'; url: string; quality?: YtQuality; audio?: YtAudio }
+  | { type: 'local'; uploadId: string; fileName: string; meta?: VideoMeta };
 
 import type { ErrorCode } from './errors';
 

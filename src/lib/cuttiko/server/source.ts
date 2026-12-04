@@ -105,7 +105,10 @@ export const sourceService = {
     if (source.type === 'youtube') {
       const dir = jobDir(jobId);
       const meta = await ytdlpService.dumpJson(source.url, signal);
-      const videoPath = await ytdlpService.download(source.url, dir, signal, onDownloadProgress);
+      const videoPath = await ytdlpService.download(source.url, dir, signal, onDownloadProgress, {
+        heightCap: source.quality && source.quality !== 'best' ? Number(source.quality) : undefined,
+        audioExt: source.audio ?? 'best',
+      });
       const probed = await ffmpegService.probe(videoPath, { withThumbnail: true });
       return {
         videoPath,
@@ -116,16 +119,21 @@ export const sourceService = {
       };
     }
 
-    // Local upload.
+    // Local upload: metadata was already probed during inspect and is passed
+    // through in the source descriptor — no re-validation, no re-probe.
     const safeId = sanitizeUploadId(source.uploadId);
     const ext = path.extname(source.fileName).toLowerCase();
     const candidates = [uploadsCandidate(safeId, ext), ...ALLOWED_VIDEO_EXTENSIONS.map((e) => uploadsCandidate(safeId, e))];
     const videoPath = candidates.find((c) => fs.existsSync(c));
     if (!videoPath) throw new CuttikoError('E_FILE_NOT_FOUND', `upload ${safeId} vanished before job start`);
-    const meta = await ffmpegService.probe(videoPath, {
-      withThumbnail: true,
-      titleOverride: path.basename(source.fileName, path.extname(source.fileName)),
-    });
+    let meta = source.meta;
+    if (!meta) {
+      // Defensive fallback (resume paths / older clients): probe once.
+      meta = await ffmpegService.probe(videoPath, {
+        withThumbnail: true,
+        titleOverride: path.basename(source.fileName, path.extname(source.fileName)),
+      });
+    }
     if (!meta.hasAudio) {
       throw new CuttikoError('E_NO_AUDIO_STREAM', `${videoPath} has no audio stream`);
     }

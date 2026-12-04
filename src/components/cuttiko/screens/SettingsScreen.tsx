@@ -288,9 +288,13 @@ export function SettingsScreen(): React.ReactElement {
       <h1 className="text-2xl font-semibold tracking-tight">Settings</h1>
 
       <Tabs value={activeSection} onValueChange={(v) => setActiveSection(v as SectionId)}>
-        <TabsList className="grid w-full grid-flow-col auto-cols-fr">
+        <TabsList className="scrollbar-thin flex w-full overflow-x-auto sm:grid sm:grid-flow-col sm:auto-cols-fr">
           {SECTIONS.map((s) => (
-            <TabsTrigger key={s.id} value={s.id} className="px-1 text-xs sm:px-2 sm:text-sm">
+            <TabsTrigger
+              key={s.id}
+              value={s.id}
+              className="min-w-fit shrink-0 px-2.5 text-xs sm:px-2 sm:text-sm"
+            >
               {TAB_LABELS[s.id]}
             </TabsTrigger>
           ))}
@@ -303,12 +307,12 @@ export function SettingsScreen(): React.ReactElement {
             title="Engines"
             description="Everything runs locally on this machine: whisper.cpp transcribes speech, a local Ollama server picks the highlights, and ffmpeg does the cutting. Nothing leaves your computer."
           >
-            <div className="grid gap-3 sm:grid-cols-3">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
               {capabilities.map((c) => (
                 <EngineCard key={c.provider} capability={c} />
               ))}
               {capabilities.length === 0 && (
-                <div className="grid gap-3 sm:col-span-3 sm:grid-cols-3" role="status" aria-label="Loading engine capabilities">
+                <div className="grid grid-cols-1 gap-3 sm:col-span-3 sm:grid-cols-3" role="status" aria-label="Loading engine capabilities">
                   <Skeleton className="h-[84px] rounded-xl" />
                   <Skeleton className="h-[84px] rounded-xl" />
                   <Skeleton className="h-[84px] rounded-xl" />

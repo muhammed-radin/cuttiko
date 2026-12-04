@@ -1,0 +1,740 @@
+    41→    41→
+    42→    42→/** Settings sections, in render order. */
+    43→    43→const SECTIONS = [
+    44→    44→  { id: 'engines', label: 'Engines' },
+    45→    45→  { id: 'clips', label: 'Clip settings' },
+    46→    46→  { id: 'export', label: 'Export defaults' },
+    47→    47→  { id: 'appearance', label: 'Appearance' },
+    48→    48→  { id: 'diagnostics', label: 'Diagnostics' },
+    49→    49→] as const;
+    50→    50→
+    51→    51→type SectionId = (typeof SECTIONS)[number]['id'];
+    52→    52→
+    53→    53→/** Short labels for the mobile-friendly tab strip. */
+    54→    54→const TAB_LABELS: Record<SectionId, string> = {
+    55→    55→  engines: 'Engines',
+    56→    56→  clips: 'Clips',
+    57→    57→  export: 'Export',
+    58→    58→  appearance: 'Appearance',
+    59→    59→  diagnostics: 'Diagnostics',
+    60→    60→};
+    61→    61→
+    62→    62→const THEMES: ReadonlyArray<'dark' | 'light' | 'system'> = ['dark', 'light', 'system'];
+    63→    63→const ASPECTS: readonly ExportOptions['aspect'][] = ['original', 'vertical'];
+    64→    64→const CAPTION_MODES: readonly ExportOptions['captions'][] = ['none', 'srt', 'burned', 'both'];
+    65→    65→const HEIGHTS: readonly ExportOptions['maxHeight'][] = [480, 720, 1080, 2160];
+    66→    66→const QUALITIES: readonly ClipSettings['qualityMode'][] = ['fast', 'balanced', 'hq'];
+    67→    67→
+    68→    68→const CAPTION_LABELS: Record<ExportOptions['captions'], string> = {
+    69→    69→  none: 'None',
+    70→    70→  srt: 'SRT file',
+    71→    71→  burned: 'Burned-in',
+    72→    72→  both: 'Both (SRT + burned)',
+    73→    73→};
+    74→    74→
+    75→    75→const THEME_LABELS: Record<'dark' | 'light' | 'system', string> = {
+    76→    76→  dark: 'Dark',
+    77→    77→  light: 'Light',
+    78→    78→  system: 'System',
+    79→    79→};
+    80→    80→
+    81→    81→/** Slider setting row: label + live font-mono value + slider. */
+    82→    82→function SliderRow(props: {
+    83→    83→  id: string;
+    84→    84→  label: string;
+    85→    85→  value: number;
+    86→    86→  suffix?: string;
+    87→    87→  min: number;
+    88→    88→  max: number;
+    89→    89→  onValueChange: (v: number) => void;
+    90→    90→}): React.ReactElement {
+    91→    91→  const { id, label, value, suffix, min, max, onValueChange } = props;
+    92→    92→  return (
+    93→    93→    <div className="flex flex-col gap-2">
+    94→    94→      <div className="flex items-center justify-between gap-3">
+    95→    95→        <Label htmlFor={id}>{label}</Label>
+    96→    96→        <span className="font-mono text-xs tabular-nums text-muted-foreground">
+    97→    97→          {value}
+    98→    98→          {suffix ?? ''}
+    99→    99→        </span>
+   100→   100→      </div>
+   101→   101→      <Slider
+   102→   102→        id={id}
+   103→   103→        aria-label={label}
+   104→   104→        min={min}
+   105→   105→        max={max}
+   106→   106→        step={1}
+   107→   107→        value={[value]}
+   108→   108→        onValueChange={(v) => onValueChange(v[0] ?? value)}
+   109→   109→      />
+   110→   110→    </div>
+   111→   111→  );
+   112→   112→}
+   113→   113→
+   114→   114→/** Bordered radio option with a 44px touch target. */
+   115→   115→function RadioOption({ value, label }: { value: string; label: string }): React.ReactElement {
+   116→   116→  return (
+   117→   117→    <label className="flex min-h-11 cursor-pointer items-center gap-3 rounded-lg border border-border px-3 py-2 transition-colors has-[[data-state=checked]]:border-primary has-[[data-state=checked]]:bg-primary/5">
+   118→   118→      <RadioGroupItem value={value} />
+   119→   119→      <span className="text-sm">{label}</span>
+   120→   120→    </label>
+   121→   121→  );
+   122→   122→}
+   123→   123→
+   124→   124→/** One anchored settings section card (CardHeader + CardContent on tokens). */
+   125→   125→function Section({
+   126→   126→  id,
+   127→   127→  title,
+   128→   128→  description,
+   129→   129→  children,
+   130→   130→}: {
+   131→   131→  id: SectionId;
+   132→   132→  title: string;
+   133→   133→  description?: string;
+   134→   134→  children: React.ReactNode;
+   135→   135→}): React.ReactElement {
+   136→   136→  return (
+   137→   137→    <Card id={id} className="scroll-mt-24 gap-4 rounded-xl border bg-card p-4 sm:p-6">
+   138→   138→      <CardHeader className="gap-1.5 px-0">
+   139→   139→        <CardTitle className="text-base">{title}</CardTitle>
+   140→   140→        {description ? <CardDescription>{description}</CardDescription> : null}
+   141→   141→      </CardHeader>
+   142→   142→      <CardContent className="px-0">{children}</CardContent>
+   143→   143→    </Card>
+   144→   144→  );
+   145→   145→}
+   146→   146→
+   147→   147→/**
+   148→   148→ * SettingsScreen: five self-persisting preference sections in tabs.
+   149→   149→ */
+   150→   150→export function SettingsScreen(): React.ReactElement {
+   151→   151→  const theme = useAppStore((s) => s.theme);
+   152→   152→  const reduceMotion = useAppStore((s) => s.reduceMotion);
+   153→   153→  const setAppearance = useAppStore((s) => s.setAppearance);
+   154→   154→  const navigate = useAppStore((s) => s.navigate);
+   155→   155→  const clipSettings = useSettingsStore((s) => s.clipSettings);
+   156→   156→  const exportDefaults = useSettingsStore((s) => s.exportDefaults);
+   157→   157→  const engines = useSettingsStore((s) => s.engines);
+   158→   158→  const updateClipSettings = useSettingsStore((s) => s.updateClipSettings);
+   159→   159→  const updateExportDefaults = useSettingsStore((s) => s.updateExportDefaults);
+   160→   160→  const updateEngines = useSettingsStore((s) => s.updateEngines);
+   161→   161→  const updateAppearance = useSettingsStore((s) => s.updateAppearance);
+   162→   162→  const capabilities = useCapabilitiesStore((s) => s.capabilities);
+   163→   163→  const engineStatus = useCapabilitiesStore((s) => s.status);
+   164→   164→  const models = useCapabilitiesStore((s) => s.models);
+   165→   165→  const checking = useCapabilitiesStore((s) => s.checking);
+   166→   166→  const refreshCapabilities = useCapabilitiesStore((s) => s.refresh);
+   167→   167→  const checkEngines = useCapabilitiesStore((s) => s.check);
+   168→   168→
+   169→   169→  const [activeSection, setActiveSection] = React.useState<SectionId>('engines');
+   170→   170→  const [sysInfo, setSysInfo] = React.useState<SystemInfo | null>(null);
+   171→   171→  const [sysError, setSysError] = React.useState<string | null>(null);
+   172→   172→  const [sysLoading, setSysLoading] = React.useState(true);
+   173→   173→  const [ollamaUrlDraft, setOllamaUrlDraft] = React.useState(engines.ollamaUrl);
+   174→   174→  const [whisperBinDraft, setWhisperBinDraft] = React.useState(engines.whisperBin);
+   175→   175→  const [whisperModelDraft, setWhisperModelDraft] = React.useState(engines.whisperModel);
+   176→   176→  const [ffmpegPathDraft, setFfmpegPathDraft] = React.useState(engines.ffmpegPath);
+   177→   177→  const [ytdlpPathDraft, setYtdlpPathDraft] = React.useState(engines.ytdlpPath);
+   178→   178→
+   179→   179→  // Keep drafts in sync when the persisted values change externally.
+   180→   180→  React.useEffect(() => {
+   181→   181→    setOllamaUrlDraft(engines.ollamaUrl);
+   182→   182→  }, [engines.ollamaUrl]);
+   183→   183→  React.useEffect(() => {
+   184→   184→    setWhisperBinDraft(engines.whisperBin);
+   185→   185→  }, [engines.whisperBin]);
+   186→   186→  React.useEffect(() => {
+   187→   187→    setWhisperModelDraft(engines.whisperModel);
+   188→   188→  }, [engines.whisperModel]);
+   189→   189→  React.useEffect(() => {
+   190→   190→    setFfmpegPathDraft(engines.ffmpegPath);
+   191→   191→  }, [engines.ffmpegPath]);
+   192→   192→  React.useEffect(() => {
+   193→   193→    setYtdlpPathDraft(engines.ytdlpPath);
+   194→   194→  }, [engines.ytdlpPath]);
+   195→   195→
+   196→   196→  // Section highlight — sections mount/unmount with the active tab, so the
+   197→   197→  // observer re-binds whenever the DOM around the section ids changes.
+   198→   198→  React.useEffect(() => {
+   199→   199→    const observer = new IntersectionObserver(
+   200→   200→      (entries) => {
+   201→   201→        for (const entry of entries) {
+   202→   202→          const found = SECTIONS.find((s) => s.id === entry.target.id);
+   203→   203→          if (entry.isIntersecting && found) setActiveSection(found.id);
+   204→   204→        }
+   205→   205→      },
+   206→   206→      { rootMargin: '-15% 0px -65% 0px', threshold: 0 },
+   207→   207→    );
+   208→   208→    for (const s of SECTIONS) {
+   209→   209→      const el = document.getElementById(s.id);
+   210→   210→      if (el) observer.observe(el);
+   211→   211→    }
+   212→   212→    return () => observer.disconnect();
+   213→   213→  }, [activeSection]);
+   214→   214→
+   215→   215→  const loadSysInfo = React.useCallback(async (): Promise<void> => {
+   216→   216→    setSysLoading(true);
+   217→   217→    setSysError(null);
+   218→   218→    try {
+   219→   219→      const info = await cuttikoApi.systemInfo();
+   220→   220→      setSysInfo(info);
+   221→   221→    } catch (e) {
+   222→   222→      setSysError(e instanceof Error ? e.message : 'Failed to load system info.');
+   223→   223→    } finally {
+   224→   224→      setSysLoading(false);
+   225→   225→    }
+   226→   226→  }, []);
+   227→   227→
+   228→   228→  React.useEffect(() => {
+   229→   229→    void loadSysInfo();
+   230→   230→    void refreshCapabilities();
+   231→   231→  }, [loadSysInfo, refreshCapabilities]);
+   232→   232→
+   233→   233→  const handleDeepCheck = async (): Promise<void> => {
+   234→   234→    try {
+   235→   235→      const st: EngineStatus = await checkEngines();
+   236→   236→      if (st.ready) toast.success('All local engines ready');
+   237→   237→      else if (st.demoMode) toast.info('Demo mode is on — the full flow runs without engines');
+   238→   238→      else toast.error('Some local engines are unavailable — see details below');
+   239→   239→    } catch (e) {
+   240→   240→      toast.error(e instanceof Error ? e.message : 'Engine check failed');
+   241→   241→    }
+   242→   242→  };
+   243→   243→
+   244→   244→  /** Commit an engines patch, then re-probe engine status. */
+   245→   245→  const commitEngines = async (
+   246→   246→    patch: Partial<Pick<EngineConfig, 'ollamaUrl' | 'whisperBin' | 'whisperModel' | 'ffmpegPath' | 'ytdlpPath'>>,
+   247→   247→  ): Promise<void> => {
+   248→   248→    await updateEngines(patch);
+   249→   249→    void refreshCapabilities();
+   250→   250→  };
+   251→   251→
+   252→   252→  const handleCopyDiagnostics = async (): Promise<void> => {
+   253→   253→    if (!sysInfo) return;
+   254→   254→    const payload = JSON.stringify({ system: sysInfo, engines: engineStatus }, null, 2);
+   255→   255→    try {
+   256→   256→      await navigator.clipboard.writeText(payload);
+   257→   257→      toast.success('Diagnostics copied to clipboard');
+   258→   258→    } catch {
+   259→   259→      toast.error('Could not access the clipboard');
+   260→   260→    }
+   261→   261→  };
+   262→   262→
+   263→   263→  const lastChecked = React.useMemo(() => {
+   264→   264→    if (!engineStatus?.checkedAt) return null;
+   265→   265→    const d = new Date(engineStatus.checkedAt);
+   266→   266→    return Number.isNaN(d.getTime()) ? null : d.toLocaleTimeString();
+   267→   267→  }, [engineStatus]);
+   268→   268→
+   269→   269→  const diagRows: ReadonlyArray<readonly [string, string]> = sysInfo
+   270→   270→    ? [
+   271→   271→        ['App version', sysInfo.appVersion || '—'],
+   272→   272→        ['ffmpeg version', sysInfo.ffmpegVersion || 'not installed'],
+   273→   273→        ['ffprobe version', sysInfo.ffprobeVersion || 'not installed'],
+   274→   274→        ['Node.js', sysInfo.nodeVersion || '—'],
+   275→   275→        ['RAM', bytesHuman(sysInfo.ram)],
+   276→   276→        ['Disk free', bytesHuman(sysInfo.diskFree)],
+   277→   277→        ['yt-dlp', sysInfo.ytdlpPath || 'not installed'],
+   278→   278→        ['whisper.cpp binary', sysInfo.whisperBin || 'not found'],
+   279→   279→        ['whisper model', sysInfo.whisperModel || 'not found'],
+   280→   280→        ['Ollama', sysInfo.ollamaVersion ? `running (v${sysInfo.ollamaVersion})` : 'not reachable'],
+   281→   281→        ['ffmpeg override', engines.ffmpegPath.trim() || 'auto-detect'],
+   282→   282→        ['yt-dlp override', engines.ytdlpPath.trim() || 'auto-detect'],
+   283→   283→      ]
+   284→   284→    : [];
+   285→   285→
+   286→   286→  return (
+   287→   287→    <div className="mx-auto w-full max-w-3xl space-y-6 pb-10 animate-in fade-in slide-in-from-bottom-2 duration-300">
+   288→   288→      <h1 className="text-2xl font-semibold tracking-tight">Settings</h1>
+   289→   289→
+   290→   290→      <Tabs value={activeSection} onValueChange={(v) => setActiveSection(v as SectionId)}>
+   291→   291→        <TabsList className="grid w-full grid-flow-col auto-cols-fr">
+   292→   292→          {SECTIONS.map((s) => (
+   293→   293→            <TabsTrigger key={s.id} value={s.id} className="px-1 text-xs sm:px-2 sm:text-sm">
+   294→   294→              {TAB_LABELS[s.id]}
+   295→   295→            </TabsTrigger>
+   296→   296→          ))}
+   297→   297→        </TabsList>
+   298→   298→
+   299→   299→        {/* ── Engines ─────────────────────────────────────────────── */}
+   300→   300→        <TabsContent value="engines" className="mt-4">
+   301→   301→          <Section
+   302→   302→            id="engines"
+   303→   303→            title="Engines"
+   304→   304→            description="Everything runs locally on this machine: whisper.cpp transcribes speech, a local Ollama server picks the highlights, and ffmpeg does the cutting. Nothing leaves your computer."
+   305→   305→          >
+   306→   306→            <div className="grid gap-3 sm:grid-cols-3">
+   307→   307→              {capabilities.map((c) => (
+   308→   308→                <EngineCard key={c.provider} capability={c} />
+   309→   309→              ))}
+   310→   310→              {capabilities.length === 0 && (
+   311→   311→                <div className="grid gap-3 sm:col-span-3 sm:grid-cols-3" role="status" aria-label="Loading engine capabilities">
+   312→   312→                  <Skeleton className="h-[84px] rounded-xl" />
+   313→   313→                  <Skeleton className="h-[84px] rounded-xl" />
+   314→   314→                  <Skeleton className="h-[84px] rounded-xl" />
+   315→   315→                </div>
+   316→   316→              )}
+   317→   317→            </div>
+   318→   318→            <div className="mt-4 flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-center">
+   319→   319→              <Button onClick={() => void handleDeepCheck()} disabled={checking} aria-label="Run deep engine check">
+   320→   320→                {checking ? (
+   321→   321→                  <Loader2 className="h-4 w-4 animate-spin" aria-hidden />
+   322→   322→                ) : (
+   323→   323→                  <RefreshCw className="h-4 w-4" aria-hidden />
+   324→   324→                )}
+   325→   325→                Run deep check
+   326→   326→              </Button>
+   327→   327→              <Button variant="outline" onClick={() => navigate('setup')} aria-label="Open engine installer">
+   328→   328→                <Wrench className="h-4 w-4" aria-hidden /> Open engine installer
+   329→   329→              </Button>
+   330→   330→              <span className="text-xs text-muted-foreground">
+   331→   331→                {lastChecked ? `Last checked ${lastChecked}` : 'Not checked yet'}
+   332→   332→              </span>
+   333→   333→            </div>
+   334→   334→
+   335→   335→            {/* ── Local engine configuration ── */}
+   336→   336→            <div className="mt-6 rounded-lg border border-border p-4">
+   337→   337→              <h3 className="mb-1 text-sm font-semibold">Local engine configuration</h3>
+   338→   338→              <p className="mb-4 text-xs text-muted-foreground">
+   339→   339→                Defaults work out of the box when Ollama runs on port 11434 and whisper-cli is on your PATH.
+   340→   340→              </p>
+   341→   341→
+   342→   342→              <div className="flex flex-col gap-4">
+   343→   343→                {/* Ollama URL */}
+   344→   344→                <div className="flex flex-col gap-1.5">
+   345→   345→                  <Label htmlFor="engines-ollama-url">Ollama server URL</Label>
+   346→   346→                  <div className="flex gap-2">
+   347→   347→                    <Input
+   348→   348→                      id="engines-ollama-url"
+   349→   349→                      value={ollamaUrlDraft}
+   350→   350→                      onChange={(e) => setOllamaUrlDraft(e.target.value)}
+   351→   351→                      onBlur={() => {
+   352→   352→                        if (ollamaUrlDraft.trim() !== engines.ollamaUrl) {
+   353→   353→                          void commitEngines({ ollamaUrl: ollamaUrlDraft.trim() });
+   354→   354→                        }
+   355→   355→                      }}
+   356→   356→                      onKeyDown={(e) => {
+   357→   357→                        if (e.key === 'Enter') (e.target as HTMLInputElement).blur();
+   358→   358→                      }}
+   359→   359→                      placeholder="http://127.0.0.1:11434"
+   360→   360→                      className="font-mono text-xs"
+   361→   361→                      spellCheck={false}
+   362→   362→                    />
+   363→   363→                    <Button
+   364→   364→                      variant="outline"
+   365→   365→                      size="icon"
+   366→   366→                      aria-label="Re-check Ollama models"
+   367→   367→                      onClick={() => void refreshCapabilities()}
+   368→   368→                    >
+   369→   369→                      <RefreshCw className={cn('h-4 w-4', checking && 'animate-spin')} aria-hidden />
+   370→   370→                    </Button>
+   371→   371→                  </div>
+   372→   372→                  <p className="text-xs text-muted-foreground">
+   373→   373→                    Start Ollama with <code className="rounded bg-muted px-1 py-0.5">ollama serve</code>, then pull a model: <code className="rounded bg-muted px-1 py-0.5">ollama pull llama3.2</code>
+   374→   374→                  </p>
+   375→   375→                </div>
+   376→   376→
+   377→   377→                {/* Ollama model */}
+   378→   378→                <div className="flex flex-col gap-1.5">
+   379→   379→                  <Label htmlFor="engines-ollama-model">Analysis model</Label>
+   380→   380→                  <Select
+   381→   381→                    value={engines.ollamaModel === '' ? 'auto' : engines.ollamaModel}
+   382→   382→                    onValueChange={(v) => {
+   383→   383→                      void updateEngines({ ollamaModel: v === 'auto' ? '' : v }).then(() => refreshCapabilities());
+   384→   384→                    }}
+   385→   385→                    disabled={!(models?.ollama.models.length ?? 0)}
+   386→   386→                  >
+   387→   387→                    <SelectTrigger id="engines-ollama-model" aria-label="Ollama analysis model" className="w-full sm:w-48">
+   388→   388→                      <SelectValue placeholder={models?.ollama.models.length ? 'Pick a model' : 'No models found'} />
+   389→   389→                    </SelectTrigger>
+   390→   390→                    <SelectContent className="max-h-64 overflow-y-auto">
+   391→   391→                      <SelectItem value="auto">Auto (first installed)</SelectItem>
+   392→   392→                      {(models?.ollama.models ?? []).map((m) => (
+   393→   393→                        <SelectItem key={m.name} value={m.name}>
+   394→   394→                          {m.name}
+   395→   395→                          {m.sizeBytes > 0 ? ` · ${bytesHuman(m.sizeBytes)}` : ''}
+   396→   396→                        </SelectItem>
+   397→   397→                      ))}
+   398→   398→                    </SelectContent>
+   399→   399→                  </Select>
+   400→   400→                  {models?.ollama.error ? (
+   401→   401→                    <p className="text-xs text-destructive">Ollama: {models.ollama.error}</p>
+   402→   402→                  ) : null}
+   403→   403→                </div>
+   404→   404→
+   405→   405→                {/* Whisper binary */}
+   406→   406→                <div className="flex flex-col gap-1.5">
+   407→   407→                  <Label htmlFor="engines-whisper-bin">whisper.cpp binary path</Label>
+   408→   408→                  <Input
+   409→   409→                    id="engines-whisper-bin"
+   410→   410→                    value={whisperBinDraft}
+   411→   411→                    onChange={(e) => setWhisperBinDraft(e.target.value)}
+   412→   412→                    onBlur={() => {
+   413→   413→                      if (whisperBinDraft.trim() !== engines.whisperBin) {
+   414→   414→                        void commitEngines({ whisperBin: whisperBinDraft.trim() });
+   415→   415→                      }
+   416→   416→                    }}
+   417→   417→                    onKeyDown={(e) => {
+   418→   418→                      if (e.key === 'Enter') (e.target as HTMLInputElement).blur();
+   419→   419→                    }}
+   420→   420→                    placeholder="Auto-detect (whisper-cli on PATH)"
+   421→   421→                    className="font-mono text-xs"
+   422→   422→                    spellCheck={false}
+   423→   423→                  />
+   424→   424→                  {models?.whisper.bin ? (
+   425→   425→                    <p className="text-xs text-success">Detected: {models.whisper.bin}</p>
+   426→   426→                  ) : null}
+   427→   427→                </div>
+   428→   428→
+   429→   429→                {/* Whisper model */}
+   430→   430→                <div className="flex flex-col gap-1.5">
+   431→   431→                  <Label htmlFor="engines-whisper-model">Whisper ggml model path</Label>
+   432→   432→                  <Input
+   433→   433→                    id="engines-whisper-model"
+   434→   434→                    value={whisperModelDraft}
+   435→   435→                    onChange={(e) => setWhisperModelDraft(e.target.value)}
+   436→   436→                    onBlur={() => {
+   437→   437→                      if (whisperModelDraft.trim() !== engines.whisperModel) {
+   438→   438→                        void commitEngines({ whisperModel: whisperModelDraft.trim() });
+   439→   439→                      }
+   440→   440→                    }}
+   441→   441→                    onKeyDown={(e) => {
+   442→   442→                      if (e.key === 'Enter') (e.target as HTMLInputElement).blur();
+   443→   443→                    }}
+   444→   444→                    placeholder="Auto-detect (.cuttiko/models/*.bin)"
+   445→   445→                    className="font-mono text-xs"
+   446→   446→                    spellCheck={false}
+   447→   447→                  />
+   448→   448→                  {models?.whisper.models.length ? (
+   449→   449→                    <p className="text-xs text-muted-foreground">
+   450→   450→                      Found in .cuttiko/models: {models.whisper.models.map((m) => m.split('/').pop()).join(', ')}
+   451→   451→                    </p>
+   452→   452→                  ) : (
+   453→   453→                    <p className="text-xs text-muted-foreground">
+   454→   454→                      Download a model (e.g. ggml-base.bin) from the whisper.cpp releases into <code className="rounded bg-muted px-1 py-0.5">.cuttiko/models/</code>
+   455→   455→                    </p>
+   456→   456→                  )}
+   457→   457→                </div>
+   458→   458→
+   459→   459→                {/* ffmpeg binary */}
+   460→   460→                <div className="flex flex-col gap-1.5">
+   461→   461→                  <Label htmlFor="engines-ffmpeg-path">ffmpeg binary path</Label>
+   462→   462→                  <Input
+   463→   463→                    id="engines-ffmpeg-path"
+   464→   464→                    value={ffmpegPathDraft}
+   465→   465→                    onChange={(e) => setFfmpegPathDraft(e.target.value)}
+   466→   466→                    onBlur={() => {
+   467→   467→                      if (ffmpegPathDraft.trim() !== engines.ffmpegPath) {
+   468→   468→                        void commitEngines({ ffmpegPath: ffmpegPathDraft.trim() });
+   469→   469→                      }
+   470→   470→                    }}
+   471→   471→                    onKeyDown={(e) => {
+   472→   472→                      if (e.key === 'Enter') (e.target as HTMLInputElement).blur();
+   473→   473→                    }}
+   474→   474→                    placeholder="Auto-detect (ffmpeg on PATH)"
+   475→   475→                    className="font-mono text-xs"
+   476→   476→                    spellCheck={false}
+   477→   477→                  />
+   478→   478→                  <p className="text-xs text-muted-foreground">Leave empty to use the ffmpeg found on your PATH.</p>
+   479→   479→                </div>
+   480→   480→
+   481→   481→                {/* yt-dlp binary */}
+   482→   482→                <div className="flex flex-col gap-1.5">
+   483→   483→                  <Label htmlFor="engines-ytdlp-path">yt-dlp binary path</Label>
+   484→   484→                  <Input
+   485→   485→                    id="engines-ytdlp-path"
+   486→   486→                    value={ytdlpPathDraft}
+   487→   487→                    onChange={(e) => setYtdlpPathDraft(e.target.value)}
+   488→   488→                    onBlur={() => {
+   489→   489→                      if (ytdlpPathDraft.trim() !== engines.ytdlpPath) {
+   490→   490→                        void commitEngines({ ytdlpPath: ytdlpPathDraft.trim() });
+   491→   491→                      }
+   492→   492→                    }}
+   493→   493→                    onKeyDown={(e) => {
+   494→   494→                      if (e.key === 'Enter') (e.target as HTMLInputElement).blur();
+   495→   495→                    }}
+   496→   496→                    placeholder="Auto-detect (yt-dlp on PATH)"
+   497→   497→                    className="font-mono text-xs"
+   498→   498→                    spellCheck={false}
+   499→   499→                  />
+   500→   500→                  <p className="text-xs text-muted-foreground">
+   501→   501→                    Only needed for YouTube URLs — local files work without it.
+   502→   502→                  </p>
+   503→   503→                </div>
+   504→   504→
+   505→   505→                {/* Demo mode */}
+   506→   506→                <div className="flex flex-col gap-2 rounded-lg border border-border p-3 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
+   507→   507→                  <div className="min-w-0">
+   508→   508→                    <Label htmlFor="engines-demo-mode">Demo mode</Label>
+   509→   509→                    <p className="text-xs text-muted-foreground">
+   510→   510→                      Run the full pipeline with generated sample content — no Ollama or whisper needed. Useful to preview the app.
+   511→   511→                    </p>
+   512→   512→                  </div>
+   513→   513→                  <Switch
+   514→   514→                    id="engines-demo-mode"
+   515→   515→                    checked={engines.demoMode}
+   516→   516→                    aria-label="Demo mode"
+   517→   517→                    onCheckedChange={(v) => {
+   518→   518→                      void updateEngines({ demoMode: v }).then(() => refreshCapabilities());
+   519→   519→                      if (v) toast.info('Demo mode on — jobs will use generated sample data');
+   520→   520→                    }}
+   521→   521→                  />
+   522→   522→                </div>
+   523→   523→              </div>
+   524→   524→            </div>
+   525→   525→          </Section>
+   526→   526→        </TabsContent>
+   527→   527→
+   528→   528→        {/* ── Default clip settings ───────────────────────────────── */}
+   529→   529→        <TabsContent value="clips" className="mt-4">
+   530→   530→          <Section
+   531→   531→            id="clips"
+   532→   532→            title="Default clip settings"
+   533→   533→            description="Applied to every new job — how many clips to find and how long they can run."
+   534→   534→          >
+   535→   535→            <div className="flex flex-col gap-6">
+   536→   536→              <SliderRow
+   537→   537→                id="settings-max-clips"
+   538→   538→                label="Max clips"
+   539→   539→                value={clipSettings.maxClips}
+   540→   540→                min={1}
+   541→   541→                max={20}
+   542→   542→                onValueChange={(v) => void updateClipSettings({ maxClips: v })}
+   543→   543→              />
+   544→   544→              <SliderRow
+   545→   545→                id="settings-min-duration"
+   546→   546→                label="Min clip length (seconds)"
+   547→   547→                value={clipSettings.minDuration}
+   548→   548→                suffix="s"
+   549→   549→                min={5}
+   550→   550→                max={120}
+   551→   551→                onValueChange={(v) => void updateClipSettings({ minDuration: v })}
+   552→   552→              />
+   553→   553→              <SliderRow
+   554→   554→                id="settings-max-duration"
+   555→   555→                label="Max clip length (seconds)"
+   556→   556→                value={clipSettings.maxDuration}
+   557→   557→                suffix="s"
+   558→   558→                min={clipSettings.minDuration + 5}
+   559→   559→                max={300}
+   560→   560→                onValueChange={(v) => void updateClipSettings({ maxDuration: v })}
+   561→   561→              />
+   562→   562→              <div className="flex flex-col gap-2">
+   563→   563→                <Label id="settings-quality-label">Quality tier</Label>
+   564→   564→                <RadioGroup
+   565→   565→                  aria-labelledby="settings-quality-label"
+   566→   566→                  value={clipSettings.qualityMode}
+   567→   567→                  onValueChange={(v) => {
+   568→   568→                    const next = QUALITIES.find((q) => q === v);
+   569→   569→                    if (next) void updateClipSettings({ qualityMode: next });
+   570→   570→                  }}
+   571→   571→                  className="grid grid-cols-1 gap-3 sm:grid-cols-3"
+   572→   572→                >
+   573→   573→                  {QUALITIES.map((q) => (
+   574→   574→                    <RadioOption key={q} value={q} label={QUALITY_LABELS[q]} />
+   575→   575→                  ))}
+   576→   576→                </RadioGroup>
+   577→   577→              </div>
+   578→   578→            </div>
+   579→   579→          </Section>
+   580→   580→        </TabsContent>
+   581→   581→
+   582→   582→        {/* ── Export defaults ─────────────────────────────────────── */}
+   583→   583→        <TabsContent value="export" className="mt-4">
+   584→   584→          <Section
+   585→   585→            id="export"
+   586→   586→            title="Export defaults"
+   587→   587→            description="Pre-filled every time the export dialog opens. Changes persist instantly."
+   588→   588→          >
+   589→   589→            <div className="flex flex-col gap-6">
+   590→   590→              <div className="flex flex-col gap-2">
+   591→   591→                <Label id="settings-aspect-label">Aspect</Label>
+   592→   592→                <RadioGroup
+   593→   593→                  aria-labelledby="settings-aspect-label"
+   594→   594→                  value={exportDefaults.aspect}
+   595→   595→                  onValueChange={(v) => {
+   596→   596→                    const next = ASPECTS.find((a) => a === v);
+   597→   597→                    if (next) void updateExportDefaults({ aspect: next });
+   598→   598→                  }}
+   599→   599→                  className="grid grid-cols-1 gap-3 sm:grid-cols-2"
+   600→   600→                >
+   601→   601→                  {ASPECTS.map((a) => (
+   602→   602→                    <RadioOption
+   603→   603→                      key={a}
+   604→   604→                      value={a}
+   605→   605→                      label={a === 'original' ? 'Original (fast)' : '9:16 vertical (re-encode)'}
+   606→   606→                    />
+   607→   607→                  ))}
+   608→   608→                </RadioGroup>
+   609→   609→              </div>
+   610→   610→
+   611→   611→              <div className="flex flex-col gap-2">
+   612→   612→                <Label id="settings-captions-label">Captions</Label>
+   613→   613→                <RadioGroup
+   614→   614→                  aria-labelledby="settings-captions-label"
+   615→   615→                  value={exportDefaults.captions}
+   616→   616→                  onValueChange={(v) => {
+   617→   617→                    const next = CAPTION_MODES.find((c) => c === v);
+   618→   618→                    if (next) void updateExportDefaults({ captions: next });
+   619→   619→                  }}
+   620→   620→                  className="grid grid-cols-1 gap-3 sm:grid-cols-2"
+   621→   621→                >
+   622→   622→                  {CAPTION_MODES.map((c) => (
+   623→   623→                    <RadioOption key={c} value={c} label={CAPTION_LABELS[c]} />
+   624→   624→                  ))}
+   625→   625→                </RadioGroup>
+   626→   626→              </div>
+   627→   627→
+   628→   628→              <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
+   629→   629→                <Label htmlFor="settings-max-height">Quality</Label>
+   630→   630→                <Select
+   631→   631→                  value={String(exportDefaults.maxHeight)}
+   632→   632→                  onValueChange={(v) => {
+   633→   633→                    const next = HEIGHTS.find((h) => String(h) === v);
+   634→   634→                    if (next) void updateExportDefaults({ maxHeight: next });
+   635→   635→                  }}
+   636→   636→                >
+   637→   637→                  <SelectTrigger id="settings-max-height" aria-label="Maximum resolution" className="w-full sm:w-48">
+   638→   638→                    <SelectValue />
+   639→   639→                  </SelectTrigger>
+   640→   640→                  <SelectContent>
+   641→   641→                    {HEIGHTS.map((h) => (
+   642→   642→                      <SelectItem key={h} value={String(h)}>
+   643→   643→                        {h}p
+   644→   644→                      </SelectItem>
+   645→   645→                    ))}
+   646→   646→                  </SelectContent>
+   647→   647→                </Select>
+   648→   648→              </div>
+   649→   649→
+   650→   650→              <div className="flex flex-col gap-1.5">
+   651→   651→                <Label htmlFor="settings-output-dir">Output folder (local)</Label>
+   652→   652→                <Input
+   653→   653→                  id="settings-output-dir"
+   654→   654→                  value={exportDefaults.outputDir}
+   655→   655→                  readOnly
+   656→   656→                  className="font-mono text-xs"
+   657→   657→                  aria-readonly="true"
+   658→   658→                />
+   659→   659→                <p className="text-xs text-muted-foreground">
+   660→   660→                  Exports are rendered into this folder on your machine and downloaded through the browser.
+   661→   661→                </p>
+   662→   662→              </div>
+   663→   663→            </div>
+   664→   664→          </Section>
+   665→   665→        </TabsContent>
+   666→   666→
+   667→   667→        {/* ── Appearance ──────────────────────────────────────────── */}
+   668→   668→        <TabsContent value="appearance" className="mt-4">
+   669→   669→          <Section
+   670→   670→            id="appearance"
+   671→   671→            title="Appearance"
+   672→   672→            description="Theme and motion preferences for the whole app."
+   673→   673→          >
+   674→   674→            <div className="flex flex-col gap-6">
+   675→   675→              <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
+   676→   676→                <div>
+   677→   677→                  <Label htmlFor="settings-theme">Theme</Label>
+   678→   678→                  <p className="text-xs text-muted-foreground">Dark, light or follow the system setting.</p>
+   679→   679→                </div>
+   680→   680→                <Select
+   681→   681→                  value={theme}
+   682→   682→                  onValueChange={(v) => {
+   683→   683→                    const next = THEMES.find((t) => t === v);
+   684→   684→                    if (!next) return;
+   685→   685→                    setAppearance({ theme: next });
+   686→   686→                    void updateAppearance({ theme: next });
+   687→   687→                  }}
+   688→   688→                >
+   689→   689→                  <SelectTrigger id="settings-theme" aria-label="Theme" className="w-full sm:w-48">
+   690→   690→                    <SelectValue />
+   691→   691→                  </SelectTrigger>
+   692→   692→                  <SelectContent>
+   693→   693→                    {THEMES.map((t) => (
+   694→   694→                      <SelectItem key={t} value={t}>
+   695→   695→                        {THEME_LABELS[t]}
+   696→   696→                      </SelectItem>
+   697→   697→                    ))}
+   698→   698→                  </SelectContent>
+   699→   699→                </Select>
+   700→   700→              </div>
+   701→   701→
+   702→   702→              <div className="flex flex-col gap-2 rounded-lg border border-border p-4 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
+   703→   703→                <div className="min-w-0">
+   704→   704→                  <Label htmlFor="settings-reduce-motion">Reduce motion</Label>
+   705→   705→                  <p className="text-xs text-muted-foreground">Skip lifts, bursts and smooth scrolling.</p>
+   706→   706→                </div>
+   707→   707→                <Switch
+   708→   708→                  id="settings-reduce-motion"
+   709→   709→                  checked={reduceMotion}
+   710→   710→                  aria-label="Reduce motion"
+   711→   711→                  onCheckedChange={(v) => {
+   712→   712→                    setAppearance({ reduceMotion: v });
+   713→   713→                    void updateAppearance({ reduceMotion: v });
+   714→   714→                  }}
+   715→   715→                />
+   716→   716→              </div>
+   717→   717→            </div>
+   718→   718→          </Section>
+   719→   719→        </TabsContent>
+   720→   720→
+   721→   721→        {/* ── Diagnostics ─────────────────────────────────────────── */}
+   722→   722→        <TabsContent value="diagnostics" className="mt-4">
+   723→   723→          <Section
+   724→   724→            id="diagnostics"
+   725→   725→            title="Diagnostics"
+   726→   726→            description="Environment snapshot for bug reports — copy it alongside any issue."
+   727→   727→          >
+   728→   728→            {sysLoading && (
+   729→   729→              <div className="flex flex-col gap-3" role="status" aria-label="Loading system info">
+   730→   730→                {Array.from({ length: 5 }, (_, i) => (
+   731→   731→                  <Skeleton key={i} className="h-5 w-full" />
+   732→   732→                ))}
+   733→   733→              </div>
+   734→   734→            )}
+   735→   735→
+   736→   736→            {!sysLoading && sysError && (
+   737→   737→              <p className="text-sm text-destructive" role="alert">
+   738→   738→                {sysError}
+   739→   739→              </p>
+   740→   740→            )}
+   741→   741→
+   742→   742→            {!sysLoading && !sysError && sysInfo && (
+   743→   743→              <>
+   744→   744→                <dl className="divide-y divide-border rounded-lg border border-border">
+   745→   745→                  {diagRows.map(([label, value]) => (
+   746→   746→                    <div key={label} className="flex items-center justify-between gap-4 px-4 py-2.5">
+   747→   747→                      <dt className="text-sm text-muted-foreground">{label}</dt>
+   748→   748→                      <dd className="min-w-0 truncate text-right text-sm font-medium">{value}</dd>
+   749→   749→                    </div>
+   750→   750→                  ))}
+   751→   751→                </dl>
+   752→   752→                <p className="mt-4 text-xs text-muted-foreground">Cuttiko v{sysInfo.appVersion}</p>
+   753→   753→              </>
+   754→   754→            )}
+   755→   755→
+   756→   756→            <div className="mt-4 flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-center">
+   757→   757→              <Button
+   758→   758→                variant="outline"
+   759→   759→                onClick={() => void handleCopyDiagnostics()}
+   760→   760→                disabled={!sysInfo}
+   761→   761→                aria-label="Copy diagnostics"
+   762→   762→              >
+   763→   763→                <Copy className="h-4 w-4" aria-hidden /> Copy diagnostics
+   764→   764→              </Button>
+   765→   765→              <Button
+   766→   766→                variant="secondary"
+   767→   767→                onClick={() => void loadSysInfo()}
+   768→   768→                disabled={sysLoading}
+   769→   769→                aria-label="Refresh diagnostics"
+   770→   770→              >
+   771→   771→                <RefreshCw className={cn('h-4 w-4', sysLoading && 'animate-spin')} aria-hidden /> Refresh
+   772→   772→              </Button>
+   773→   773→            </div>
+   774→   774→          </Section>
+   775→   775→        </TabsContent>
+   776→   776→      </Tabs>
+   777→   777→    </div>
+   778→   778→  );
+   779→   779→}
+   780→   780→

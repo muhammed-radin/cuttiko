@@ -292,6 +292,7 @@ export const jobManager = {
 
     try {
       // ── validate
+      const isLocal = job.source.type === 'local';
       await jobManager.emitProgress(
         job,
         'validate',
@@ -309,7 +310,14 @@ export const jobManager = {
           };
           jobLog(job.jobId, 'Resume: source video already on disk — download skipped');
         } else {
-          await jobManager.emitProgress(job, 'metadata', 10, 'Resolving source', runtimeLabel);
+          if (isLocal) {
+            // Disk video: already uploaded + inspected — validate/metadata/
+            // download are display-skipped in the stepper and cost nothing.
+            jobLog(job.jobId, 'Disk video: validation, metadata and download steps are skipped — the file is already on this machine');
+            await jobManager.emitProgress(job, 'metadata', 10, 'Reading saved metadata', runtimeLabel);
+          } else {
+            await jobManager.emitProgress(job, 'metadata', 10, 'Resolving source', runtimeLabel);
+          }
           resolved = await sourceService.resolve(job.source, job.jobId, signal, (p) => {
             void jobManager.emitProgress(job, 'download', p, `Fetching video ${Math.round(p)}%`);
           });
@@ -835,15 +843,28 @@ export const jobManager = {
     if (!clipRow) throw new CuttikoError('E_INVALID_PAYLOAD', `unknown clip ${clipId}`);
     if (!(end > start)) throw new CuttikoError('E_INVALID_SETTINGS', `retrim start>=end (${start} >= ${end})`);
 
-    // Source video path: local uploads keep their path derivable from sourceRef.
+    // Source video path: local uploads live in the uploads dir, YouTube
+    // downloads in the per-job dir (available until the job is dismissed).
     const jobRow = clipRow.job;
-    if (jobRow.sourceType !== 'local') {
-      throw new CuttikoError('E_INVALID_PAYLOAD', 'retrim is only available for local uploads in this build');
+    let videoPath: string | null = null;
+    if (jobRow.sourceType === 'local') {
+      const candidates = fs.existsSync(UPLOADS_DIR)
+        ? fs.readdirSync(UPLOADS_DIR).filter((f) => f.startsWith(`${jobRow.sourceRef}.`))
+        : [];
+      if (candidates.length > 0) videoPath = path.join(UPLOADS_DIR, candidates[0]);
+    } else {
+      const dir = jobDir(jobRow.id);
+      if (fs.existsSync(dir)) {
+        let best: { file: string; size: number } | null = null;
+        for (const file of fs.readdirSync(dir)) {
+          if (!/\.(mp4|mkv|webm|mov|m4v|avi)$/i.test(file)) continue;
+          const size = fs.statSync(path.join(dir, file)).size;
+          if (size > 0 && (!best || size > best.size)) best = { file: path.join(dir, file), size };
+        }
+        if (best) videoPath = best.file;
+      }
     }
-    const uploads = fs.existsSync(UPLOADS_HELPER()) ? UPLOADS_HELPER() : '';
-    const candidates = fs.readdirSync(uploads).filter((f) => f.startsWith(`${jobRow.sourceRef}.`));
-    if (candidates.length === 0) throw new CuttikoError('E_FILE_NOT_FOUND', 'uploaded source file is gone');
-    const videoPath = path.join(uploads, candidates[0]);
+    if (!videoPath) throw new CuttikoError('E_FILE_NOT_FOUND', 'source video is gone — the clip cannot be re-trimmed');
 
     await ffmpegService.cutClip(videoPath, clipRow.filePath, start, end);
     const duration = Math.round((end - start) * 10) / 10;
@@ -869,15 +890,6 @@ export const jobManager = {
     };
   },
 };
-
-/**
- * Uploads dir path accessor (kept as a function to avoid import cycles).
- *
- * @returns Absolute uploads dir path.
- */
-function UPLOADS_HELPER(): string {
-  return UPLOADS_DIR;
-}
 
 /** Event-name constants re-exported for this module's readability. */
 const EVENTS_PORT_EVENT = {

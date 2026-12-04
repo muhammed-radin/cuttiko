@@ -1,0 +1,893 @@
+     1→/**
+     2→ * Job orchestrator (PROMPT §6.11). One active job at a time. Owns the full
+     3→ * pipeline: validate → metadata → download → extract → transcribe → analyze
+     4→ * → cut → finalize, emitting throttled progress events over the socket
+     5→ * bridge, persisting job/clip state to the database, and cleaning up temp
+     6→ * dirs on cancel/dismissal.
+     7→ *
+     8→ * Exports: jobManager, getJobManager.
+     9→ */
+    10→
+    11→import fs from 'fs';
+    12→import path from 'path';
+    13→import { db } from '@/lib/db';
+    14→import { CuttikoError, toJobError } from '../shared/errors';
+    15→import { PHASE_WEIGHTS, UPLOADS_DIR, ALLOWED_VIDEO_EXTENSIONS } from '../shared/constants';
+    16→import { ProgressThrottle, emitEvent } from './emitter';
+    17→import { logger } from './logger';
+    18→import { jobDir, ensureWorkspace, safeRemove } from './paths';
+    19→import { ffmpegService } from './ffmpeg';
+    20→import { transcribeService } from './transcribe';
+    21→import { analyzeTranscript } from './analyze';
+    22→import { writeSrtForClip } from './srt';
+    23→import { sourceService, type ResolvedSource } from './source';
+    24→import { registerMedia, clearJobMedia } from './allowlist';
+    25→import { jobLog, jobLogStore } from './joblog';
+    26→import { settingsService } from './settings';
+    27→import type {
+    28→  Clip,
+    29→  ClipSettings,
+    30→  EngineConfig,
+    31→  JobError,
+    32→  JobProgress,
+    33→  JobSnapshot,
+    34→  Phase,
+    35→  RawClipSegment,
+    36→  Source,
+    37→  Transcript,
+    38→  VideoMeta,
+    39→} from '../shared/types';
+    40→
+    41→/**
+    42→ * Restored artifacts for a resumed job. Every field that is present lets the
+    43→ * pipeline skip the corresponding phase safely (checkpoint semantics); absent
+    44→ * fields re-run that phase.
+    45→ */
+    46→interface ResumeContext {
+    47→  meta: VideoMeta;
+    48→  /** Video file still available on disk (job dir for YT, uploads for local). */
+    49→  videoPath: string;
+    50→  /** Extracted audio.wav when it survived the interruption. */
+    51→  audioPath: string | null;
+    52→  transcript: Transcript | null;
+    53→  /** Highlight candidates persisted before/at the cut phase. */
+    54→  candidates: RawClipSegment[] | null;
+    55→  /** Clip indexes whose MP4 already exists on disk. */
+    56→  completedIdx: Set<number>;
+    57→  /** Existing Clip DB rows keyed by idx (restore-without-recut source). */
+    58→  rows: Map<
+    59→    number,
+    60→    {
+    61→      id: string;
+    62→      srtPath: string;
+    63→      srtContent: string;
+    64→      thumbPath: string | null;
+    65→      title: string;
+    66→      reason: string;
+    67→      score: number;
+    68→      start: number;
+    69→      end: number;
+    70→    }
+    71→  >;
+    72→}
+    73→
+    74→/** In-memory state for the active job (DB is the source of truth for snapshots). */
+    75→interface ActiveJob {
+    76→  jobId: string;
+    77→  settings: ClipSettings;
+    78→  engine: EngineConfig;
+    79→  phase: Phase;
+    80→  startedAt: number;
+    81→  endedAt: number | null;
+    82→  cancelled: boolean;
+    83→  abort: AbortController;
+    84→  throttle: ProgressThrottle;
+    85→  logs: string[];
+    86→  source: Source;
+    87→  /** Checkpoint data when this run continues an interrupted job. */
+    88→  resume?: ResumeContext | null;
+    89→}
+    90→
+    91→const g = globalThis as unknown as { __cuttikoJob?: ActiveJob | null };
+    92→if (g.__cuttikoJob === undefined) g.__cuttikoJob = null;
+    93→
+    94→/**
+    95→ * Mark jobs left `running` by a dead process as `interrupted`. A crash,
+    96→ * power loss or server kill leaves the DB row running forever; snapshot /
+    97→ * start / resume calls reconcile it so the UI can offer a safe resume.
+    98→ *
+    99→ * Runs on every call — it only touches rows whose status is 'running' and
+   100→ * that are not the current in-memory active job, which by definition are
+   101→ * orphans of a dead process. Cheap: one indexed query, no writes normally.
+   102→ */
+   103→async function sweepInterrupted(): Promise<void> {
+   104→  try {
+   105→    const stale = await db.job.findMany({ where: { status: 'running' } });
+   106→    for (const row of stale) {
+   107→      if (g.__cuttikoJob?.jobId === row.id) continue;
+   108→      const interrupted: JobError = {
+   109→        jobId: row.id,
+   110→        phase: row.phase as Phase,
+   111→        code: 'E_JOB_INTERRUPTED',
+   112→        message: 'The app or computer was stopped before this run finished.',
+   113→      };
+   114→      await db.job
+   115→        .update({
+   116→          where: { id: row.id },
+   117→          data: {
+   118→            status: 'interrupted',
+   119→            detail: 'Interrupted — ready to resume',
+   120→            errorJson: JSON.stringify(interrupted),
+   121→            updatedAt: new Date(),
+   122→          },
+   123→        })
+   124→        .catch(() => undefined);
+   125→      logger.warn('job marked interrupted after restart', { jobId: row.id });
+   126→    }
+   127→  } catch {
+   128→    // DB may not be ready during early boot; the next call retries.
+   129→  }
+   130→}
+   131→
+   132→/**
+   133→ * Validate clip settings before accepting a job.
+   134→ *
+   135→ * @param s Candidate settings.
+   136→ * @throws CuttikoError E_INVALID_SETTINGS on violations.
+   137→ */
+   138→function validateSettings(s: ClipSettings): void {
+   139→  if (!Number.isFinite(s.minDuration) || s.minDuration < 5 || s.minDuration > 120) {
+   140→    throw new CuttikoError('E_INVALID_SETTINGS', `minDuration=${s.minDuration}`);
+   141→  }
+   142→  if (!Number.isFinite(s.maxDuration) || s.maxDuration <= s.minDuration || s.maxDuration > 300) {
+   143→    throw new CuttikoError('E_INVALID_SETTINGS', `maxDuration=${s.maxDuration} minDuration=${s.minDuration}`);
+   144→  }
+   145→  if (!Number.isInteger(s.maxClips) || s.maxClips < 1 || s.maxClips > 20) {
+   146→    throw new CuttikoError('E_INVALID_SETTINGS', `maxClips=${s.maxClips}`);
+   147→  }
+   148→}
+   149→
+   150→/**
+   151→ * Compute overall percent from phase weights.
+   152→ *
+   153→ * @param phasesBefore Sum of weights of fully completed phases.
+   154→ * @param phase Current phase weight.
+   155→ * @param phasePercent 0-100 progress within the current phase.
+   156→ * @returns Overall 0-100 percent.
+   157→ */
+   158→function overallPercent(phasesBefore: number, phase: Phase, phasePercent: number): number {
+   159→  const w = PHASE_WEIGHTS[phase] ?? 0;
+   160→  const pct = phasesBefore + (w * Math.min(100, Math.max(0, phasePercent))) / 100;
+   161→  return Math.min(99.5, Math.max(0, pct));
+   162→}
+   163→
+   164→/**
+   165→ * Sum weights of all phases strictly before `phase` in execution order.
+   166→ *
+   167→ * @param phase Current phase.
+   168→ * @returns Cumulative weight before it.
+   169→ */
+   170→function weightBefore(phase: Phase): number {
+   171→  const order: Phase[] = ['validate', 'metadata', 'download', 'extract', 'transcribe', 'analyze', 'cut', 'finalize'];
+   172→  let sum = 0;
+   173→  for (const p of order) {
+   174→    if (p === phase) break;
+   175→    sum += PHASE_WEIGHTS[p] ?? 0;
+   176→  }
+   177→  return sum;
+   178→}
+   179→
+   180→/** JobManager facade. */
+   181→export const jobManager = {
+   182→  /**
+   183→   * Whether a job is currently running.
+   184→   *
+   185→   * @returns True when a job is active.
+   186→   */
+   187→  isRunning(): boolean {
+   188→    const job = g.__cuttikoJob ?? null;
+   189→    return job !== null && job.endedAt === null && !job.cancelled;
+   190→  },
+   191→
+   192→  /**
+   193→   * Start a new clipping job.
+   194→   *
+   195→   * @param input.source Source descriptor (youtube url or local uploadId).
+   196→   * @param input.settings Clip settings.
+   197→   * @returns The created jobId.
+   198→   * @throws CuttikoError E_JOB_IN_PROGRESS / E_INVALID_SETTINGS / E_INVALID_PAYLOAD.
+   199→   */
+   200→  async startJob(input: { source: Source; settings: ClipSettings }): Promise<{ jobId: string }> {
+   201→    if (jobManager.isRunning()) throw new CuttikoError('E_JOB_IN_PROGRESS');
+   202→    await sweepInterrupted();
+   203→    validateSettings(input.settings);
+   204→    if (input.source.type === 'youtube' && !/^https?:\/\//.test(input.source.url)) {
+   205→      throw new CuttikoError('E_INVALID_PAYLOAD', 'source.url must be an http(s) URL');
+   206→    }
+   207→
+   208→    // Engine configuration always comes from server-side persisted settings
+   209→    // (the client never supplies engine endpoints).
+   210→    const persisted = await settingsService.all();
+   211→
+   212→    ensureWorkspace();
+   213→    const jobId = `job_${crypto.randomUUID().replaceAll('-', '').slice(0, 10)}`;
+   214→    const job: ActiveJob = {
+   215→      jobId,
+   216→      settings: input.settings,
+   217→      engine: persisted.engines,
+   218→      phase: 'validate',
+   219→      startedAt: Date.now(),
+   220→      endedAt: null,
+   221→      cancelled: false,
+   222→      abort: new AbortController(),
+   223→      throttle: new ProgressThrottle(10),
+   224→      logs: [],
+   225→      source: input.source,
+   226→    };
+   227→    g.__cuttikoJob = job;
+   228→
+   229→    await db.job.create({
+   230→      data: {
+   231→        id: jobId,
+   232→        sourceType: input.source.type,
+   233→        sourceRef: input.source.type === 'youtube' ? input.source.url : input.source.uploadId,
+   234→        title: input.source.type === 'local' ? input.source.fileName : input.source.url,
+   235→        status: 'running',
+   236→        phase: 'validate',
+   237→        percent: 0,
+   238→        settingsJson: JSON.stringify(input.settings),
+   239→        startedAt: new Date(job.startedAt),
+   240→        updatedAt: new Date(job.startedAt),
+   241→      },
+   242→    });
+   243→
+   244→    logger.info('job started', { jobId, source: input.source.type });
+   245→    // Pipeline runs in the background; the route returns the jobId immediately.
+   246→    void jobManager.runPipeline(job).catch(() => undefined);
+   247→    return { jobId };
+   248→  },
+   249→
+   250→  /**
+   251→   * Emit throttled progress for the active job (DB + socket).
+   252→   *
+   253→   * @param job Active job.
+   254→   * @param phase Current phase.
+   255→   * @param phasePercent 0-100 within phase.
+   256→   * @param detail Human status line.
+   257→   * @param runtimeLabel Runtime badge text (optional).
+   258→   */
+   259→  async emitProgress(job: ActiveJob, phase: Phase, phasePercent: number, detail: string, runtimeLabel?: string): Promise<void> {
+   260→    job.phase = phase;
+   261→    const percent = overallPercent(weightBefore(phase), phase, phasePercent);
+   262→    const payload: JobProgress = {
+   263→      jobId: job.jobId,
+   264→      phase,
+   265→      percent: Math.round(percent * 10) / 10,
+   266→      phasePercent: Math.round(phasePercent * 10) / 10,
+   267→      detail,
+   268→      ...(runtimeLabel ? { runtimeLabel } : {}),
+   269→      elapsedMs: Date.now() - job.startedAt,
+   270→    };
+   271→    job.throttle.offer(EVENTS_PORT_EVENT.jobProgress, payload);
+   272→    await db.job.update({
+   273→      where: { id: job.jobId },
+   274→      data: { phase, percent, detail, updatedAt: new Date(), ...(runtimeLabel ? { runtimeLabel } : {}) },
+   275→    }).catch(() => undefined);
+   276→  },
+   277→
+   278→  /**
+   279→   * Execute the whole pipeline for a job. Never throws to callers; failures
+   280→   * are persisted + emitted as clip:error.
+   281→   *
+   282→   * @param job Active job record.
+   283→   */
+   284→  async runPipeline(job: ActiveJob, resume?: ResumeContext | null): Promise<void> {
+   285→    const signal = job.abort.signal;
+   286→    const dir = jobDir(job.jobId);
+   287→    let resolved: ResolvedSource | null = null;
+   288→    let phase: Phase = 'validate';
+   289→    const runtimeLabel = job.engine.demoMode
+   290→      ? 'demo mode · all local'
+   291→      : 'ffmpeg · whisper.cpp · Ollama (all local)';
+   292→
+   293→    try {
+   294→      // ── validate
+   295→      await jobManager.emitProgress(
+   296→        job,
+   297→        'validate',
+   298→        0,
+   299→        resume ? 'Resuming — validating saved state' : 'Validating request',
+   300→        runtimeLabel,
+   301→      );
+   302→      if (!signal.aborted) {
+   303→        phase = 'metadata';
+   304→        if (resume) {
+   305→          resolved = {
+   306→            videoPath: resume.videoPath,
+   307→            meta: resume.meta,
+   308→            cleanup: async () => undefined,
+   309→          };
+   310→          jobLog(job.jobId, 'Resume: source video already on disk — download skipped');
+   311→        } else {
+   312→          await jobManager.emitProgress(job, 'metadata', 10, 'Resolving source', runtimeLabel);
+   313→          resolved = await sourceService.resolve(job.source, job.jobId, signal, (p) => {
+   314→            void jobManager.emitProgress(job, 'download', p, `Fetching video ${Math.round(p)}%`);
+   315→          });
+   316→          jobLog(job.jobId, `Source resolved: ${resolved.meta.title} (${resolved.meta.durationLabel})`);
+   317→        }
+   318→      }
+   319→
+   320→      // ── download progress is emitted via resolve callback; metadata complete
+   321→      await jobManager.emitProgress(job, 'metadata', 100, resolved!.meta.title, runtimeLabel);
+   322→      await db.job.update({
+   323→        where: { id: job.jobId },
+   324→        data: { title: resolved!.meta.title, metaJson: JSON.stringify(resolved!.meta), updatedAt: new Date() },
+   325→      }).catch(() => undefined);
+   326→
+   327→      // ── extract audio (restored from the checkpoint when it survived)
+   328→      phase = 'extract';
+   329→      const wavPath = path.join(dir, 'audio.wav');
+   330→      const wavReady = Boolean(resume?.audioPath && fs.existsSync(resume.audioPath));
+   331→      if (wavReady) {
+   332→        jobLog(job.jobId, 'Resume: audio track restored from checkpoint');
+   333→        await jobManager.emitProgress(job, 'extract', 100, 'Audio track restored');
+   334→      } else {
+   335→        await jobManager.emitProgress(job, 'extract', 0, 'Extracting audio track');
+   336→        await ffmpegService.extractAudio(resolved!.videoPath, wavPath, resolved!.meta.duration, (p) => {
+   337→          void jobManager.emitProgress(job, 'extract', p, `Extracting audio ${Math.round(p)}%`);
+   338→        }, signal);
+   339→        jobLog(job.jobId, 'Audio extracted (16 kHz mono WAV)');
+   340→      }
+   341→
+   342→      // ── transcribe (skipped when the transcript survived the interruption)
+   343→      phase = 'transcribe';
+   344→      const transcript: Transcript = resume?.transcript
+   345→        ? resume.transcript
+   346→        : await (async () => {
+   347→            await jobManager.emitProgress(job, 'transcribe', 0, 'Transcribing speech');
+   348→            const t = await transcribeService.transcribe({
+   349→              wavPath,
+   350→              workDir: dir,
+   351→              durationSec: resolved!.meta.duration,
+   352→              engine: job.engine,
+   353→              signal,
+   354→              onProgress: (p, detail) => {
+   355→                void jobManager.emitProgress(job, 'transcribe', p, detail);
+   356→              },
+   357→            });
+   358→            await fs.promises.writeFile(path.join(dir, 'transcript.json'), JSON.stringify(t), 'utf8');
+   359→            jobLog(job.jobId, `Transcript ready: ${t.segments.length} segments in ${Math.round(t.elapsedMs / 1000)}s`);
+   360→            await db.job.update({
+   361→              where: { id: job.jobId },
+   362→              data: { transcriptJson: JSON.stringify(t), updatedAt: new Date() },
+   363→            }).catch(() => undefined);
+   364→            return t;
+   365→          })();
+   366→      if (resume?.transcript) jobLog(job.jobId, 'Resume: transcript restored from checkpoint');
+   367→
+   368→      // ── analyze (skipped when the highlight candidates were already saved)
+   369→      phase = 'analyze';
+   370→      const candidates: RawClipSegment[] = resume?.candidates
+   371→        ? resume.candidates
+   372→        : await (async () => {
+   373→            await jobManager.emitProgress(job, 'analyze', 5, 'AI is selecting highlights');
+   374→            const picked = await analyzeTranscript({
+   375→              transcript,
+   376→              settings: job.settings,
+   377→              videoDuration: resolved!.meta.duration,
+   378→              engine: job.engine,
+   379→              signal,
+   380→              onProgress: (p, detail) => {
+   381→                void jobManager.emitProgress(job, 'analyze', p, detail);
+   382→              },
+   383→            });
+   384→            await db.job.update({
+   385→              where: { id: job.jobId },
+   386→              data: { candidatesJson: JSON.stringify(picked), updatedAt: new Date() },
+   387→            }).catch(() => undefined);
+   388→            return picked;
+   389→          })();
+   390→      if (resume?.candidates) {
+   391→        jobLog(job.jobId, `Resume: ${candidates.length} saved highlight(s) restored — no re-analysis needed`);
+   392→      } else {
+   393→        jobLog(job.jobId, `AI selected ${candidates.length} highlight${candidates.length === 1 ? '' : 's'}`);
+   394→      }
+   395→
+   396→      // ── cut (finished clips are restored, not re-cut)
+   397→      phase = 'cut';
+   398→      const clipsDir = path.join(dir, 'clips');
+   399→      await fs.promises.mkdir(clipsDir, { recursive: true });
+   400→      const clips: Clip[] = [];
+   401→      for (let i = 0; i < candidates.length; i += 1) {
+   402→        if (signal.aborted) throw new CuttikoError('E_CANCELLED');
+   403→        const cand = candidates[i];
+   404→        const pct = (i / candidates.length) * 100;
+   405→        const clipId = `c_${job.jobId}_${i}`;
+   406→        const clipPath = path.join(clipsDir, `clip_${i}.mp4`);
+   407→        const srtPath = path.join(clipsDir, `clip_${i}.srt`);
+   408→        const thumbPath = path.join(clipsDir, `clip_${i}.jpg`);
+   409→        const saved = resume?.rows.get(i) ?? null;
+   410→        const alreadyCut = Boolean(resume && saved && resume.completedIdx.has(i));
+   411→
+   412→        let clip: Clip;
+   413→        if (alreadyCut && saved) {
+   414→          await jobManager.emitProgress(job, 'cut', pct, `Restored clip ${i + 1}/${candidates.length}`);
+   415→          // Repair missing sidecars and re-register media (allowlist is in-memory).
+   416→          registerMedia(clipPath, clipId);
+   417→          if (saved.srtContent && !fs.existsSync(srtPath)) {
+   418→            await fs.promises.writeFile(srtPath, saved.srtContent, 'utf8').catch(() => undefined);
+   419→          }
+   420→          let thumbId = '';
+   421→          if (saved.thumbPath && fs.existsSync(saved.thumbPath)) {
+   422→            thumbId = registerMedia(saved.thumbPath, `t_${clipId}`);
+   423→          } else {
+   424→            try {
+   425→              await ffmpegService.extractThumbnail(resolved!.videoPath, cand.start + 1, thumbPath);
+   426→              thumbId = registerMedia(thumbPath, `t_${clipId}`);
+   427→            } catch {
+   428→              thumbId = '';
+   429→            }
+   430→          }
+   431→          clip = {
+   432→            id: saved.id,
+   433→            filePath: clipPath,
+   434→            previewUrl: `/api/media/${saved.id}`,
+   435→            title: saved.title,
+   436→            reason: saved.reason,
+   437→            start: saved.start,
+   438→            end: saved.end,
+   439→            duration: Math.round((saved.end - saved.start) * 10) / 10,
+   440→            score: saved.score,
+   441→            srtPath,
+   442→            srtId: registerMedia(srtPath, `s_${clipId}`),
+   443→            thumbId,
+   444→          };
+   445→          jobLog(job.jobId, `Clip ${i + 1} restored from checkpoint: "${clip.title}"`);
+   446→        } else {
+   447→          await jobManager.emitProgress(job, 'cut', pct, `Cutting clip ${i + 1}/${candidates.length}`);
+   448→
+   449→          await ffmpegService.cutClip(resolved!.videoPath, clipPath, cand.start, cand.end, signal);
+   450→          const srtContent = await writeSrtForClip(transcript.segments, cand.start, cand.end, srtPath);
+   451→          let thumbId = '';
+   452→          try {
+   453→            await ffmpegService.extractThumbnail(resolved!.videoPath, cand.start + 1, thumbPath);
+   454→            thumbId = registerMedia(thumbPath, `t_${clipId}`);
+   455→          } catch {
+   456→            thumbId = '';
+   457→          }
+   458→
+   459→          clip = {
+   460→            id: clipId,
+   461→            filePath: clipPath,
+   462→            previewUrl: `/api/media/${registerMedia(clipPath, clipId)}`,
+   463→            title: cand.title,
+   464→            reason: cand.reason,
+   465→            start: Math.round(cand.start * 10) / 10,
+   466→            end: Math.round(cand.end * 10) / 10,
+   467→            duration: Math.round((cand.end - cand.start) * 10) / 10,
+   468→            score: Math.round(cand.score * 100) / 100,
+   469→            srtPath,
+   470→            srtId: registerMedia(srtPath, `s_${clipId}`),
+   471→            thumbId,
+   472→          };
+   473→
+   474→          await db.clip.upsert({
+   475→            where: { id: clip.id },
+   476→            update: {
+   477→              idx: i,
+   478→              start: clip.start,
+   479→              end: clip.end,
+   480→              duration: clip.duration,
+   481→              title: clip.title,
+   482→              reason: clip.reason,
+   483→              score: clip.score,
+   484→              filePath: clip.filePath,
+   485→              srtPath,
+   486→              thumbPath,
+   487→              srtContent,
+   488→            },
+   489→            create: {
+   490→              id: clip.id,
+   491→              jobId: job.jobId,
+   492→              idx: i,
+   493→              start: clip.start,
+   494→              end: clip.end,
+   495→              duration: clip.duration,
+   496→              title: clip.title,
+   497→              reason: clip.reason,
+   498→              score: clip.score,
+   499→              filePath: clip.filePath,
+   500→              srtPath,
+   501→              thumbPath,
+   502→              srtContent,
+   503→            },
+   504→          }).catch(() => undefined);
+   505→          jobLog(job.jobId, `Clip ${i + 1} cut: "${clip.title}" (${clip.duration}s)`);
+   506→        }
+   507→        clips.push(clip);
+   508→      }
+   509→
+   510→      // ── finalize
+   511→      phase = 'finalize';
+   512→      await jobManager.emitProgress(job, 'finalize', 50, 'Wrapping up');
+   513→      job.endedAt = Date.now();
+   514→      await db.job.update({
+   515→        where: { id: job.jobId },
+   516→        data: { status: 'complete', phase: 'finalize', percent: 100, detail: `Found ${clips.length} clips`, updatedAt: new Date() },
+   517→      }).catch(() => undefined);
+   518→      job.throttle.flush(EVENTS_PORT_EVENT.jobProgress, {
+   519→        jobId: job.jobId,
+   520→        phase: 'finalize',
+   521→        percent: 100,
+   522→        detail: `Found ${clips.length} clips`,
+   523→        elapsedMs: Date.now() - job.startedAt,
+   524→      } satisfies JobProgress);
+   525→      emitEvent(EVENTS_PORT_EVENT.jobComplete, {
+   526→        jobId: job.jobId,
+   527→        clips,
+   528→        meta: resolved!.meta,
+   529→        transcript,
+   530→      } satisfies import('../shared/types').JobComplete);
+   531→      logger.info('job complete', { jobId: job.jobId, clips: clips.length });
+   532→    } catch (e) {
+   533→      const jobError: JobError = toJobError(e, job.jobId, phase);
+   534→      job.endedAt = Date.now();
+   535→      const cancelled = jobError.code === 'E_CANCELLED' || signal.aborted;
+   536→      await db.job.update({
+   537→        where: { id: job.jobId },
+   538→        data: {
+   539→          status: cancelled ? 'cancelled' : 'error',
+   540→          errorJson: JSON.stringify(jobError),
+   541→          updatedAt: new Date(),
+   542→        },
+   543→      }).catch(() => undefined);
+   544→      if (cancelled) {
+   545→        await safeRemove(dir);
+   546→        logger.info('job cancelled', { jobId: job.jobId });
+   547→        emitEvent(EVENTS_PORT_EVENT.jobError, { ...jobError, code: 'E_CANCELLED', message: 'Cancelled.' });
+   548→      } else {
+   549→        // Preserve clips when the failure happened at/after cut for inspection.
+   550→        if (phase !== 'cut' && phase !== 'finalize') await safeRemove(dir);
+   551→        logger.error('job failed', e, { jobId: job.jobId, phase });
+   552→        jobLog(job.jobId, `Failed in ${phase}: ${jobError.message}`);
+   553→        emitEvent(EVENTS_PORT_EVENT.jobError, jobError);
+   554→      }
+   555→    }
+   556→  },
+   557→
+   558→  /**
+   559→   * Safely resume an interrupted (or failed) job from its last checkpoint.
+   560→   *
+   561→   * Rebuilds a resume context from the database + disk: metadata, source video
+   562→   * (job dir for YouTube, uploads dir for local), audio.wav, transcript,
+   563→   * persisted highlight candidates and already-cut clip files. Completed work
+   564→   * is kept; only the missing tail of the pipeline re-runs.
+   565→   *
+   566→   * @param jobId Job id to resume.
+   567→   * @returns The resumed jobId.
+   568→   * @throws CuttikoError E_JOB_IN_PROGRESS / E_JOB_NOT_RESUMABLE / E_INVALID_SETTINGS.
+   569→   */
+   570→  async resumeJob(jobId: string): Promise<{ jobId: string }> {
+   571→    await sweepInterrupted();
+   572→    if (jobManager.isRunning()) throw new CuttikoError('E_JOB_IN_PROGRESS');
+   573→    const row = await db.job.findUnique({ where: { id: jobId }, include: { clips: true } });
+   574→    if (!row) throw new CuttikoError('E_INVALID_PAYLOAD', `unknown job ${jobId}`);
+   575→    if (row.status !== 'interrupted' && row.status !== 'error') {
+   576→      throw new CuttikoError('E_JOB_NOT_RESUMABLE', `status=${row.status}`);
+   577→    }
+   578→
+   579→    const persisted = await settingsService.all();
+   580→    const settings: ClipSettings = row.settingsJson
+   581→      ? (JSON.parse(row.settingsJson) as ClipSettings)
+   582→      : persisted.clipSettings;
+   583→    validateSettings(settings);
+   584→
+   585→    // ── rebuild artifacts from DB + disk
+   586→    const dir = jobDir(jobId);
+   587→    const meta = row.metaJson ? (JSON.parse(row.metaJson) as VideoMeta) : null;
+   588→
+   589→    // Source video: YouTube keeps it in the job dir, local in the uploads dir.
+   590→    let videoPath: string | null = null;
+   591→    if (row.sourceType === 'youtube') {
+   592→      if (fs.existsSync(dir)) {
+   593→        let best: { file: string; size: number } | null = null;
+   594→        for (const file of fs.readdirSync(dir)) {
+   595→          const ext = path.extname(file).toLowerCase();
+   596→          if (!ALLOWED_VIDEO_EXTENSIONS.includes(ext as (typeof ALLOWED_VIDEO_EXTENSIONS)[number])) continue;
+   597→          const size = fs.statSync(path.join(dir, file)).size;
+   598→          if (!best || size > best.size) best = { file: path.join(dir, file), size };
+   599→        }
+   600→        if (best && best.size > 0) videoPath = best.file;
+   601→      }
+   602→    } else {
+   603→      videoPath =
+   604→        ALLOWED_VIDEO_EXTENSIONS.map((ext) => path.join(UPLOADS_DIR, `${row.sourceRef}${ext}`)).find((p) =>
+   605→          fs.existsSync(p),
+   606→        ) ?? null;
+   607→    }
+   608→
+   609→    const transcript = row.transcriptJson ? (JSON.parse(row.transcriptJson) as Transcript) : null;
+   610→    const candidates: RawClipSegment[] | null = row.candidatesJson
+   611→      ? (JSON.parse(row.candidatesJson) as RawClipSegment[])
+   612→      : null;
+   613→
+   614→    if (!meta || !videoPath || (candidates && !transcript)) {
+   615→      const why = !meta ? 'metadata missing' : !videoPath ? 'source video is gone' : 'transcript missing';
+   616→      throw new CuttikoError('E_JOB_NOT_RESUMABLE', why);
+   617→    }
+   618→
+   619→    // Clip rows: existing files are checkpoints, missing ones re-cut.
+   620→    const rows = new Map<
+   621→      number,
+   622→      {
+   623→        id: string;
+   624→        srtPath: string;
+   625→        srtContent: string;
+   626→        thumbPath: string | null;
+   627→        title: string;
+   628→        reason: string;
+   629→        score: number;
+   630→        start: number;
+   631→        end: number;
+   632→      }
+   633→    >();
+   634→    const completedIdx = new Set<number>();
+   635→    for (const c of row.clips.slice().sort((a, b) => a.idx - b.idx)) {
+   636→      let done = false;
+   637→      try {
+   638→        done = fs.existsSync(c.filePath) && fs.statSync(c.filePath).size > 0;
+   639→      } catch {
+   640→        done = false;
+   641→      }
+   642→      rows.set(c.idx, {
+   643→        id: c.id,
+   644→        srtPath: c.srtPath,
+   645→        srtContent: c.srtContent,
+   646→        thumbPath: c.thumbPath,
+   647→        title: c.title,
+   648→        reason: c.reason,
+   649→        score: c.score,
+   650→        start: c.start,
+   651→        end: c.end,
+   652→      });
+   653→      if (done) completedIdx.add(c.idx);
+   654→    }
+   655→
+   656→    const audioPath = path.join(dir, 'audio.wav');
+   657→    const resumeCtx: ResumeContext = {
+   658→      meta,
+   659→      videoPath,
+   660→      audioPath: fs.existsSync(audioPath) ? audioPath : null,
+   661→      transcript,
+   662→      candidates,
+   663→      completedIdx,
+   664→      rows,
+   665→    };
+   666→
+   667→    const source: Source =
+   668→      row.sourceType === 'youtube'
+   669→        ? { type: 'youtube', url: row.sourceRef }
+   670→        : { type: 'local', uploadId: row.sourceRef, fileName: row.title };
+   671→
+   672→    const job: ActiveJob = {
+   673→      jobId,
+   674→      settings,
+   675→      engine: persisted.engines,
+   676→      phase: 'validate',
+   677→      startedAt: Date.now(),
+   678→      endedAt: null,
+   679→      cancelled: false,
+   680→      abort: new AbortController(),
+   681→      throttle: new ProgressThrottle(10),
+   682→      logs: [],
+   683→      source,
+   684→      resume: resumeCtx,
+   685→    };
+   686→    g.__cuttikoJob = job;
+   687→
+   688→    await db.job
+   689→      .update({
+   690→        where: { id: jobId },
+   691→        data: { status: 'running', detail: 'Resuming…', errorJson: null, updatedAt: new Date() },
+   692→      })
+   693→      .catch(() => undefined);
+   694→    jobLog(jobId, 'Resume started — completed steps are kept');
+   695→    logger.info('job resume started', {
+   696→      jobId,
+   697→      completedClips: completedIdx.size,
+   698→      hasTranscript: Boolean(transcript),
+   699→      hasCandidates: Boolean(candidates),
+   700→    });
+   701→    void jobManager.runPipeline(job, resumeCtx).catch(() => undefined);
+   702→    return { jobId };
+   703→  },
+   704→
+   705→  /**
+   706→   * Cancel the active job. Aborts the pipeline signal; the pipeline cleans up.
+   707→   *
+   708→   * @param jobId Job id to cancel (mismatch ignored).
+   709→   */
+   710→  async cancelJob(jobId: string): Promise<void> {
+   711→    const job = g.__cuttikoJob;
+   712→    if (!job || job.jobId !== jobId) return;
+   713→    job.cancelled = true;
+   714→    job.abort.abort(new CuttikoError('E_CANCELLED'));
+   715→  },
+   716→
+   717→  /**
+   718→   * Abort everything (process shutdown hook). Keeps artifacts and marks the
+   719→   * job interrupted so it can be resumed safely after a restart.
+   720→   */
+   721→  async killAll(): Promise<void> {
+   722→    const job = g.__cuttikoJob;
+   723→    if (!job) return;
+   724→    job.cancelled = true;
+   725→    job.abort.abort(new CuttikoError('E_CANCELLED'));
+   726→    const interrupted: JobError = {
+   727→      jobId: job.jobId,
+   728→      phase: job.phase,
+   729→      code: 'E_JOB_INTERRUPTED',
+   730→      message: 'Cuttiko was closed while this run was in progress.',
+   731→    };
+   732→    await db.job
+   733→      .update({
+   734→        where: { id: job.jobId },
+   735→        data: {
+   736→          status: 'interrupted',
+   737→          detail: 'Interrupted — ready to resume',
+   738→          errorJson: JSON.stringify(interrupted),
+   739→          updatedAt: new Date(),
+   740→        },
+   741→      })
+   742→      .catch(() => undefined);
+   743→    jobLog(job.jobId, 'Interrupted by shutdown — artifacts kept for resume');
+   744→    g.__cuttikoJob = null;
+   745→  },
+   746→
+   747→  /**
+   748→   * Dismiss a finished job: remove temp dir, uploaded file and allowlist
+   749→   * entries. Called by "New clip" on the Results screen.
+   750→   *
+   751→   * @param jobId Job id.
+   752→   */
+   753→  async dismissJob(jobId: string): Promise<void> {
+   754→    await safeRemove(jobDir(jobId));
+   755→    await db.job.delete({ where: { id: jobId } }).catch(() => undefined);
+   756→    clearJobMedia(jobId);
+   757→    if (g.__cuttikoJob?.jobId === jobId) g.__cuttikoJob = null;
+   758→    logger.info('job dismissed', { jobId });
+   759→  },
+   760→
+   761→  /**
+   762→   * Build a snapshot for a job (active or historical from DB).
+   763→   *
+   764→   * @param jobId Job id.
+   765→   * @returns Snapshot or null when unknown.
+   766→   */
+   767→  async snapshot(jobId: string): Promise<JobSnapshot | null> {
+   768→    await sweepInterrupted();
+   769→    const row = await db.job.findUnique({ where: { id: jobId }, include: { clips: true } });
+   770→    if (!row) return null;
+   771→    const job = g.__cuttikoJob;
+   772→    const meta = row.metaJson ? (JSON.parse(row.metaJson) as VideoMeta) : null;
+   773→    const transcript = row.transcriptJson ? (JSON.parse(row.transcriptJson) as Transcript) : null;
+   774→    const error = row.errorJson ? (JSON.parse(row.errorJson) as JobError) : null;
+   775→    const clips: Clip[] = row.clips
+   776→      .slice()
+   777→      .sort((a, b) => a.idx - b.idx)
+   778→      .map((c) => ({
+   779→        id: c.id,
+   780→        filePath: c.filePath,
+   781→        previewUrl: `/api/media/${c.id}`,
+   782→        title: c.title,
+   783→        reason: c.reason,
+   784→        start: c.start,
+   785→        end: c.end,
+   786→        duration: c.duration,
+   787→        score: c.score,
+   788→        srtPath: c.srtPath,
+   789→        srtId: `s_${c.id}`,
+   790→        thumbId: c.thumbPath ? `t_${c.id}` : '',
+   791→      }));
+   792→    const ended = job?.endedAt ?? row.updatedAt.getTime();
+   793→    return {
+   794→      jobId: row.id,
+   795→      status: row.status as JobSnapshot['status'],
+   796→      phase: row.phase as Phase,
+   797→      percent: row.percent,
+   798→      phasePercent: null,
+   799→      detail: row.detail,
+   800→      runtimeLabel: row.runtimeLabel,
+   801→      elapsedMs: Math.max(0, ended - row.startedAt.getTime()),
+   802→      sourceType: row.sourceType as 'youtube' | 'local',
+   803→      title: row.title,
+   804→      meta,
+   805→      clips,
+   806→      transcript,
+   807→      error,
+   808→      logs: jobLogStore(jobId).slice(-500),
+   809→    };
+   810→  },
+   811→
+   812→  /**
+   813→   * Snapshot for the most recent job overall.
+   814→   *
+   815→   * @returns Snapshot or null when no jobs exist.
+   816→   */
+   817→  async latestSnapshot(): Promise<JobSnapshot | null> {
+   818→    await sweepInterrupted();
+   819→    const row = await db.job.findFirst({ orderBy: { startedAt: 'desc' } });
+   820→    if (!row) return null;
+   821→    return jobManager.snapshot(row.id);
+   822→  },
+   823→
+   824→  /**
+   825→   * Re-cut an existing clip to a new start/end (clip:retrim).
+   826→   *
+   827→   * @param clipId Clip id.
+   828→   * @param start New start (s, source-absolute).
+   829→   * @param end New end (s, source-absolute).
+   830→   * @returns The updated Clip.
+   831→   * @throws CuttikoError (E_INVALID_PAYLOAD / E_FFMPEG_FAILED).
+   832→   */
+   833→  async retrimClip(clipId: string, start: number, end: number): Promise<Clip> {
+   834→    const clipRow = await db.clip.findUnique({ where: { id: clipId }, include: { job: true } });
+   835→    if (!clipRow) throw new CuttikoError('E_INVALID_PAYLOAD', `unknown clip ${clipId}`);
+   836→    if (!(end > start)) throw new CuttikoError('E_INVALID_SETTINGS', `retrim start>=end (${start} >= ${end})`);
+   837→
+   838→    // Source video path: local uploads keep their path derivable from sourceRef.
+   839→    const jobRow = clipRow.job;
+   840→    if (jobRow.sourceType !== 'local') {
+   841→      throw new CuttikoError('E_INVALID_PAYLOAD', 'retrim is only available for local uploads in this build');
+   842→    }
+   843→    const uploads = fs.existsSync(UPLOADS_HELPER()) ? UPLOADS_HELPER() : '';
+   844→    const candidates = fs.readdirSync(uploads).filter((f) => f.startsWith(`${jobRow.sourceRef}.`));
+   845→    if (candidates.length === 0) throw new CuttikoError('E_FILE_NOT_FOUND', 'uploaded source file is gone');
+   846→    const videoPath = path.join(uploads, candidates[0]);
+   847→
+   848→    await ffmpegService.cutClip(videoPath, clipRow.filePath, start, end);
+   849→    const duration = Math.round((end - start) * 10) / 10;
+   850→    await db.clip.update({
+   851→      where: { id: clipId },
+   852→      data: { start: Math.round(start * 10) / 10, end: Math.round(end * 10) / 10, duration },
+   853→    });
+   854→
+   855→    logger.info('clip retrimmed', { clipId, start, end });
+   856→    return {
+   857→      id: clipRow.id,
+   858→      filePath: clipRow.filePath,
+   859→      previewUrl: `/api/media/${clipRow.id}`,
+   860→      title: clipRow.title,
+   861→      reason: clipRow.reason,
+   862→      start: Math.round(start * 10) / 10,
+   863→      end: Math.round(end * 10) / 10,
+   864→      duration,
+   865→      score: clipRow.score,
+   866→      srtPath: clipRow.srtPath,
+   867→      srtId: `s_${clipRow.id}`,
+   868→      thumbId: clipRow.thumbPath ? `t_${clipRow.id}` : '',
+   869→    };
+   870→  },
+   871→};
+   872→
+   873→/**
+   874→ * Uploads dir path accessor (kept as a function to avoid import cycles).
+   875→ *
+   876→ * @returns Absolute uploads dir path.
+   877→ */
+   878→function UPLOADS_HELPER(): string {
+   879→  return UPLOADS_DIR;
+   880→}
+   881→
+   882→/** Event-name constants re-exported for this module's readability. */
+   883→const EVENTS_PORT_EVENT = {
+   884→  jobProgress: 'clip:progress',
+   885→  jobComplete: 'clip:complete',
+   886→  jobError: 'clip:error',
+   887→};
+   888→
+   889→/** Singleton accessor honoring HMR-safe global storage. */
+   890→export function getJobManager(): typeof jobManager {
+   891→  return jobManager;
+   892→}
+   893→

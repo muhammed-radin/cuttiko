@@ -13,7 +13,7 @@
 
 'use client';
 
-import { useEffect, useMemo, useReducer, useRef, useState } from 'react';
+import { useEffect, useMemo, useReducer, useState } from 'react';
 import { AlertTriangle, ChevronDown, Play, Trash2, X } from 'lucide-react';
 import { toast } from 'sonner';
 import { useAppStore } from '@/stores/cuttiko/app';
@@ -77,13 +77,13 @@ export function ProcessingScreen(): React.ReactElement {
   const clips = useJobStore((s) => s.clips);
   const transcript = useJobStore((s) => s.transcript);
   const jobId = useJobStore((s) => s.jobId);
+  const sourceType = useJobStore((s) => s.sourceType);
+  const startedAt = useJobStore((s) => s.startedAt);
 
   const [logOpen, setLogOpen] = useState(false);
   const [debugOpen, setDebugOpen] = useState(false);
   /** Local 1s re-render tick while the job is running. */
   const [, bumpTick] = useReducer((count: number) => count + 1, 0);
-  /** Last known store elapsed plus the wall-clock time it arrived. */
-  const elapsedBaseRef = useRef({ ms: elapsedMs, at: Date.now() });
 
   // Nothing to process while idle — go back to the create flow.
   useEffect(() => {
@@ -102,14 +102,9 @@ export function ProcessingScreen(): React.ReactElement {
     }
   }, [status, navigate]);
 
-  // Keep a wall-clock baseline next to the freshest store elapsed value.
-  useEffect(() => {
-    elapsedBaseRef.current = { ms: elapsedMs, at: Date.now() };
-  }, [elapsedMs]);
-
   // Re-render once per second while running; the elapsed label derives from
-  // the store baseline (+1000/s of wall clock) without double counting when
-  // progress events carry authoritative elapsed values.
+  // the wall-clock start time (no ref reads during render), falling back to
+  // the authoritative store value when the run has settled.
   useEffect(() => {
     if (status !== 'running') return;
     const id = window.setInterval(bumpTick, 1000);
@@ -117,8 +112,8 @@ export function ProcessingScreen(): React.ReactElement {
   }, [status]);
 
   const shownElapsed =
-    status === 'running'
-      ? elapsedBaseRef.current.ms + Math.max(0, Date.now() - elapsedBaseRef.current.at)
+    status === 'running' && startedAt !== null
+      ? Math.max(elapsedMs, Date.now() - startedAt)
       : elapsedMs;
 
   const completedPhases = useMemo(() => {
@@ -138,11 +133,18 @@ export function ProcessingScreen(): React.ReactElement {
   // overall progress, the download phase never ran (local uploads skip it).
   const skippedPhases = useMemo<Phase[]>(() => {
     if (!phase) return [];
-    if (PHASE_ORDER.indexOf(phase) > PHASE_ORDER.indexOf('download') && percent < DOWNLOAD_SKIP_PERCENT) {
+    const cur = PHASE_ORDER.indexOf(phase);
+    if (sourceType === 'local') {
+      // Disk videos never validate/download — mark the pre-extract steps as
+      // skipped once the pipeline has moved past them.
+      const preDownload: Phase[] = ['validate', 'metadata', 'download'];
+      return preDownload.filter((p) => PHASE_ORDER.indexOf(p) < cur);
+    }
+    if (cur > PHASE_ORDER.indexOf('download') && percent < DOWNLOAD_SKIP_PERCENT) {
       return ['download'];
     }
     return [];
-  }, [phase, percent]);
+  }, [phase, percent, sourceType]);
 
   const phases = useMemo(
     () =>

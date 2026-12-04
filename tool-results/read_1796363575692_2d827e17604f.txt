@@ -1,0 +1,853 @@
+     1→/**
+     2→ * SetupScreen: the engine & model installer page.
+     3→ *
+     4→ * For every pipeline engine (FFmpeg, yt-dlp, whisper.cpp, whisper model,
+     5→ * Ollama server, Ollama model) the user gets exactly the promised flow:
+     6→ * found → "Continue" moves to the next step; missing → "Install via
+     7→ * Cuttiko" (in-app download with live progress) or "Manual setup"
+     8→ * (instructions + path field, re-probed instantly).
+     9→ *
+    10→ * All engines stay LOCAL. Downloads come from official upstream releases
+    11→ * and land inside .cuttiko/bin + .cuttiko/models.
+    12→ *
+    13→ * Exports: SetupScreen.
+    14→ */
+    15→
+    16→'use client';
+    17→
+    18→import * as React from 'react';
+    19→import {
+    20→  ArrowRight,
+    21→  CheckCircle2,
+    22→  CircleAlert,
+    23→  Cpu,
+    24→  Download,
+    25→  ExternalLink,
+    26→  FileAudio,
+    27→  Loader2,
+    28→  MessageSquare,
+    29→  Play,
+    30→  RefreshCw,
+    31→  Server,
+    32→  Square,
+    33→  Terminal,
+    34→  Wrench,
+    35→  X,
+    36→  XCircle,
+    37→} from 'lucide-react';
+    38→import type { LucideIcon } from 'lucide-react';
+    39→import { toast } from 'sonner';
+    40→
+    41→import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
+    42→import { Badge } from '@/components/ui/badge';
+    43→import { Button } from '@/components/ui/button';
+    44→import { Card } from '@/components/ui/card';
+    45→import {
+    46→  Dialog,
+    47→  DialogContent,
+    48→  DialogDescription,
+    49→  DialogFooter,
+    50→  DialogHeader,
+    51→  DialogTitle,
+    52→} from '@/components/ui/dialog';
+    53→import { Input } from '@/components/ui/input';
+    54→import { Label } from '@/components/ui/label';
+    55→import { Progress } from '@/components/ui/progress';
+    56→import {
+    57→  Select,
+    58→  SelectContent,
+    59→  SelectItem,
+    60→  SelectTrigger,
+    61→  SelectValue,
+    62→} from '@/components/ui/select';
+    63→import { Skeleton } from '@/components/ui/skeleton';
+    64→import { bytesHuman } from '@/lib/cuttiko/shared/format';
+    65→import {
+    66→  INSTALL_TARGETS,
+    67→  OLLAMA_MODEL_CHOICES,
+    68→  WHISPER_MODEL_CHOICES,
+    69→} from '@/lib/cuttiko/shared/installer';
+    70→import type { InstallTarget, SetupStatus } from '@/lib/cuttiko/shared/installer';
+    71→import { useAppStore } from '@/stores/cuttiko/app';
+    72→import { useSettingsStore } from '@/stores/cuttiko/settings';
+    73→import { useSetupStore } from '@/stores/cuttiko/setup';
+    74→import { cn } from '@/lib/utils';
+    75→
+    76→/** Icon per install step. */
+    77→const STEP_ICONS: Record<InstallTarget, LucideIcon> = {
+    78→  ffmpeg: Wrench,
+    79→  ytdlp: Download,
+    80→  'whisper-bin': FileAudio,
+    81→  'whisper-model': Cpu,
+    82→  'ollama-server': Server,
+    83→  'ollama-model': MessageSquare,
+    84→};
+    85→
+    86→/** Derived display state of one setup step. */
+    87→interface StepState {
+    88→  found: boolean;
+    89→  optional: boolean;
+    90→  badge: string;
+    91→  badgeTone: 'ok' | 'missing' | 'warn' | 'busy';
+    92→  detail: string;
+    93→}
+    94→
+    95→/**
+    96→ * Derive one step's display state from the granular setup probes.
+    97→ *
+    98→ * @param target Install target.
+    99→ * @param status Live probe payload.
+   100→ * @returns Display state.
+   101→ */
+   102→function deriveStep(target: InstallTarget, status: SetupStatus): StepState {
+   103→  switch (target) {
+   104→    case 'ffmpeg': {
+   105→      const ok = status.ffmpeg.found && status.ffprobe.found;
+   106→      return {
+   107→        found: ok,
+   108→        optional: false,
+   109→        badge: ok ? 'Found' : 'Missing',
+   110→        badgeTone: ok ? 'ok' : 'missing',
+   111→        detail: ok ? `${status.ffmpeg.detail} · ${status.ffprobe.detail}` : 'ffmpeg or ffprobe is not installed',
+   112→      };
+   113→    }
+   114→    case 'ytdlp':
+   115→      return {
+   116→        found: status.ytdlp.found,
+   117→        optional: true,
+   118→        badge: status.ytdlp.found ? 'Found' : 'Missing',
+   119→        badgeTone: status.ytdlp.found ? 'ok' : 'warn',
+   120→        detail: status.ytdlp.found ? status.ytdlp.detail : 'Needed only for YouTube sources — local files work without it',
+   121→      };
+   122→    case 'whisper-bin':
+   123→      return {
+   124→        found: status.whisperBin.found,
+   125→        optional: false,
+   126→        badge: status.whisperBin.found ? 'Found' : 'Missing',
+   127→        badgeTone: status.whisperBin.found ? 'ok' : 'missing',
+   128→        detail: status.whisperBin.found ? status.whisperBin.detail : 'The local speech-to-text engine',
+   129→      };
+   130→    case 'whisper-model':
+   131→      return {
+   132→        found: status.whisperModel.found,
+   133→        optional: false,
+   134→        badge: status.whisperModel.found ? 'Found' : 'Missing',
+   135→        badgeTone: status.whisperModel.found ? 'ok' : 'missing',
+   136→        detail: status.whisperModel.found ? status.whisperModel.detail : 'No ggml model downloaded yet',
+   137→      };
+   138→    case 'ollama-server':
+   139→      return {
+   140→        found: status.ollama.reachable,
+   141→        optional: false,
+   142→        badge: status.ollama.reachable ? 'Running' : status.ollama.binaryPresent ? 'Installed — not running' : 'Missing',
+   143→        badgeTone: status.ollama.reachable ? 'ok' : status.ollama.binaryPresent ? 'warn' : 'missing',
+   144→        detail: status.ollama.reachable ? status.ollama.detail : `No Ollama server answering at ${status.ollama.url}`,
+   145→      };
+   146→    case 'ollama-model': {
+   147→      const has = status.ollama.reachable && status.ollama.models.length > 0;
+   148→      return {
+   149→        found: has,
+   150→        optional: false,
+   151→        badge: has ? 'Found' : 'Missing',
+   152→        badgeTone: has ? 'ok' : 'missing',
+   153→        detail: has
+   154→          ? `${status.ollama.models.length} model${status.ollama.models.length === 1 ? '' : 's'}: ${status.ollama.models.slice(0, 3).map((m) => m.name).join(', ')}`
+   155→          : 'No chat model pulled yet',
+   156→      };
+   157→    }
+   158→  }
+   159→}
+   160→
+   161→/**
+   162→ * Whether the resolved probe was auto-managed by Cuttiko (downloaded /
+   163→ * started by the in-app installer).
+   164→ */
+   165→function probeManaged(target: InstallTarget, status: SetupStatus): boolean {
+   166→  switch (target) {
+   167→    case 'ffmpeg':
+   168→      return Boolean(status.ffmpeg.managed || status.ffprobe.managed);
+   169→    case 'ytdlp':
+   170→      return Boolean(status.ytdlp.managed);
+   171→    case 'whisper-bin':
+   172→      return Boolean(status.whisperBin.managed);
+   173→    case 'whisper-model':
+   174→      return Boolean(status.whisperModel.managed);
+   175→    case 'ollama-server':
+   176→    case 'ollama-model':
+   177→      return Boolean(status.ollama.managed);
+   178→  }
+   179→}
+   180→
+   181→/** Manual setup content per target. */
+   182→const MANUAL_DOCS: Record<InstallTarget, { title: string; lines: string[]; link?: { label: string; href: string } }> = {
+   183→  ffmpeg: {
+   184→    title: 'Install FFmpeg manually',
+   185→    lines: [
+   186→      'macOS: brew install ffmpeg',
+   187→      'Debian/Ubuntu: sudo apt install ffmpeg',
+   188→      'Windows: download a static build and unzip it anywhere',
+   189→    ],
+   190→    link: { label: 'ffmpeg.org/download', href: 'https://ffmpeg.org/download.html' },
+   191→  },
+   192→  ytdlp: {
+   193→    title: 'Install yt-dlp manually',
+   194→    lines: [
+   195→      'macOS: brew install yt-dlp',
+   196→      'Debian/Ubuntu or any Python machine: pip install yt-dlp',
+   197→      'Windows: download yt-dlp.exe from the releases page',
+   198→    ],
+   199→    link: { label: 'github.com/yt-dlp/yt-dlp/releases', href: 'https://github.com/yt-dlp/yt-dlp/releases' },
+   200→  },
+   201→  'whisper-bin': {
+   202→    title: 'Install whisper.cpp manually',
+   203→    lines: [
+   204→      'git clone https://github.com/ggml-org/whisper.cpp',
+   205→      'cd whisper.cpp && cmake -B build && cmake --build build --target whisper-cli -j',
+   206→      'macOS: brew install whisper-cpp',
+   207→    ],
+   208→    link: { label: 'github.com/ggml-org/whisper.cpp', href: 'https://github.com/ggml-org/whisper.cpp' },
+   209→  },
+   210→  'whisper-model': {
+   211→    title: 'Add a ggml model manually',
+   212→    lines: [
+   213→      'Download any ggml model from the official whisper.cpp repo',
+   214→      'Place it in .cuttiko/models/ (or pick the exact file below)',
+   215→      'Example: curl -L -o .cuttiko/models/ggml-base.bin "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin?download=true"',
+   216→    ],
+   217→    link: { label: 'huggingface.co/ggerganov/whisper.cpp', href: 'https://huggingface.co/ggerganov/whisper.cpp' },
+   218→  },
+   219→  'ollama-server': {
+   220→    title: 'Install Ollama manually',
+   221→    lines: [
+   222→      'Download the official installer for your OS from ollama.com/download',
+   223→      'Windows/macOS: run the installer — it starts the server automatically',
+   224→      'Linux: curl -fsSL https://ollama.com/install.sh | sh  (then `ollama serve`)',
+   225→    ],
+   226→    link: { label: 'ollama.com/download', href: 'https://ollama.com/download' },
+   227→  },
+   228→  'ollama-model': {
+   229→    title: 'Pull a model manually',
+   230→    lines: [
+   231→      'With Ollama running, open a terminal and run:',
+   232→      'ollama pull llama3.2:3b',
+   233→      'Cuttiko will auto-detect any model you pull.',
+   234→    ],
+   235→    link: { label: 'ollama.com/library', href: 'https://ollama.com/library' },
+   236→  },
+   237→};
+   238→
+   239→/** Status badge for one step: outline chip with a semantic status icon. */
+   240→function StatusBadge({ state }: { state: StepState }): React.ReactElement {
+   241→  const icon =
+   242→    state.badgeTone === 'ok' ? (
+   243→      <CheckCircle2 className="h-3.5 w-3.5 text-success" aria-hidden />
+   244→    ) : state.badgeTone === 'warn' ? (
+   245→      <CircleAlert className="h-3.5 w-3.5 text-warning" aria-hidden />
+   246→    ) : state.badgeTone === 'busy' ? (
+   247→      <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />
+   248→    ) : (
+   249→      <XCircle className="h-3.5 w-3.5 text-destructive" aria-hidden />
+   250→    );
+   251→  return (
+   252→    <Badge variant="outline" className="shrink-0 gap-1.5 font-medium">
+   253→      {icon}
+   254→      {state.badge}
+   255→    </Badge>
+   256→  );
+   257→}
+   258→
+   259→/**
+   260→ * SetupScreen: step-by-step engine & model installer.
+   261→ */
+   262→export function SetupScreen(): React.ReactElement {
+   263→  const navigate = useAppStore((s) => s.navigate);
+   264→  const updateEngines = useSettingsStore((s) => s.updateEngines);
+   265→
+   266→  const status = useSetupStore((s) => s.status);
+   267→  const loading = useSetupStore((s) => s.loading);
+   268→  const task = useSetupStore((s) => s.task);
+   269→  const whisperModelFile = useSetupStore((s) => s.whisperModelFile);
+   270→  const ollamaModelTag = useSetupStore((s) => s.ollamaModelTag);
+   271→  const manualTarget = useSetupStore((s) => s.manualTarget);
+   272→  const refresh = useSetupStore((s) => s.refresh);
+   273→  const startInstall = useSetupStore((s) => s.startInstall);
+   274→  const cancelInstall = useSetupStore((s) => s.cancelInstall);
+   275→  const pollTask = useSetupStore((s) => s.pollTask);
+   276→  const setManualTarget = useSetupStore((s) => s.setManualTarget);
+   277→  const setSelection = useSetupStore((s) => s.setSelection);
+   278→
+   279→  const [activeStep, setActiveStep] = React.useState(0);
+   280→
+   281→  // Initial probe + re-attach to a running install after reload.
+   282→  React.useEffect(() => {
+   283→    void refresh();
+   284→    void pollTask();
+   285→  }, [refresh, pollTask]);
+   286→
+   287→  // Track the first missing step once probes land (guide the user).
+   288→  React.useEffect(() => {
+   289→    if (!status) return;
+   290→    const firstMissing = INSTALL_TARGETS.findIndex((t) => {
+   291→      const st = deriveStep(t.target, status);
+   292→      return !st.found;
+   293→    });
+   294→    if (firstMissing >= 0) setActiveStep(firstMissing);
+   295→  }, [status?.checkedAt]);
+   296→
+   297→  const running = task?.status === 'running';
+   298→  const allRequired =
+   299→    status !== null &&
+   300→    INSTALL_TARGETS.every((t) => {
+   301→      if (t.target === 'ytdlp') return true; // optional
+   302→      return deriveStep(t.target, status).found;
+   303→    });
+   304→
+   305→  const requiredReady = status
+   306→    ? INSTALL_TARGETS.filter((t) => t.target !== 'ytdlp' && deriveStep(t.target, status).found).length
+   307→    : 0;
+   308→  const requiredTotal = INSTALL_TARGETS.length - 1;
+   309→
+   310→  const handleInstall = async (target: InstallTarget): Promise<void> => {
+   311→    await startInstall(target);
+   312→    toast.info(`Installing ${INSTALL_TARGETS.find((t) => t.target === target)?.name ?? target}…`);
+   313→  };
+   314→
+   315→  const handleTaskDoneNavigation = React.useCallback(
+   316→    (target: InstallTarget): void => {
+   317→      const idx = INSTALL_TARGETS.findIndex((t) => t.target === target);
+   318→      if (idx === activeStep && idx < INSTALL_TARGETS.length - 1) setActiveStep(idx + 1);
+   319→    },
+   320→    [activeStep],
+   321→  );
+   322→
+   323→  // Auto-advance when an install finishes successfully on the active step.
+   324→  const lastDoneRef = React.useRef<string | null>(null);
+   325→  React.useEffect(() => {
+   326→    if (task?.status === 'done' && lastDoneRef.current !== task.updatedAt) {
+   327→      lastDoneRef.current = task.updatedAt;
+   328→      toast.success('Installed', { description: task.detail });
+   329→      handleTaskDoneNavigation(task.target);
+   330→    }
+   331→  }, [task, handleTaskDoneNavigation]);
+   332→
+   333→  // Toast immediately when an install fails (visible even when scrolled away).
+   334→  const lastErrorToastRef = React.useRef<string | null>(null);
+   335→  React.useEffect(() => {
+   336→    if (task?.status === 'error' && lastErrorToastRef.current !== task.updatedAt) {
+   337→      lastErrorToastRef.current = task.updatedAt;
+   338→      toast.error('Install failed', { description: (task.error ?? task.detail).slice(0, 220) });
+   339→    }
+   340→    if (task?.status === 'cancelled' && lastErrorToastRef.current !== task.updatedAt) {
+   341→      lastErrorToastRef.current = task.updatedAt;
+   342→      toast.info('Install cancelled');
+   343→    }
+   344→  }, [task]);
+   345→
+   346→  const enableDemo = async (): Promise<void> => {
+   347→    await updateEngines({ demoMode: true });
+   348→    toast.success('Demo mode enabled', { description: 'The full pipeline runs with generated sample content — no engines needed.' });
+   349→    navigate('home');
+   350→  };
+   351→
+   352→  return (
+   353→    <div className="mx-auto w-full max-w-3xl space-y-6 pb-10 animate-in fade-in slide-in-from-bottom-2 duration-300">
+   354→      {/* ── Header ─────────────────────────────────────────────── */}
+   355→      <header className="flex flex-col gap-3">
+   356→        <div className="flex flex-wrap items-start justify-between gap-3">
+   357→          <div className="min-w-0">
+   358→            <h1 className="text-2xl font-semibold tracking-tight">Engines &amp; models</h1>
+   359→            <p className="mt-1 text-sm text-muted-foreground">
+   360→              Found it? Continue to the next step. Missing? Install via Cuttiko — or set it up manually.
+   361→            </p>
+   362→          </div>
+   363→          <Button
+   364→            variant="outline"
+   365→            onClick={() => void refresh()}
+   366→            disabled={loading || running}
+   367→            aria-label="Re-check all engines"
+   368→          >
+   369→            <RefreshCw className={cn('h-4 w-4', loading && 'animate-spin')} aria-hidden />
+   370→            Re-check all
+   371→          </Button>
+   372→        </div>
+   373→      </header>
+   374→
+   375→      {/* ── Readiness summary ──────────────────────────────────── */}
+   376→      {status && (
+   377→        <Card className="gap-3 p-4" role="status">
+   378→          <div className="flex flex-wrap items-center justify-between gap-2">
+   379→            <p className="text-sm font-medium">
+   380→              {requiredReady} of {requiredTotal} ready
+   381→            </p>
+   382→            <span className="text-xs text-muted-foreground">yt-dlp is optional and not counted</span>
+   383→          </div>
+   384→          <Progress
+   385→            value={Math.round((requiredReady / requiredTotal) * 100)}
+   386→            className="h-2"
+   387→            aria-label="Required engines ready"
+   388→          />
+   389→        </Card>
+   390→      )}
+   391→      {status && allRequired && (
+   392→        <Alert>
+   393→          <CheckCircle2 className="text-success" aria-hidden />
+   394→          <AlertTitle>All engines ready</AlertTitle>
+   395→          <AlertDescription className="flex flex-col gap-3">
+   396→            <span>Cuttiko will run 100% on this machine — transcription, analysis and cutting all stay local.</span>
+   397→            <span>
+   398→              <Button onClick={() => navigate('home')}>Start clipping</Button>
+   399→            </span>
+   400→          </AlertDescription>
+   401→        </Alert>
+   402→      )}
+   403→
+   404→      {/* ── Steps ──────────────────────────────────────────────── */}
+   405→      <ol className="relative flex flex-col gap-4" aria-label="Setup steps">
+   406→        <span aria-hidden className="absolute left-3.5 top-6 bottom-6 w-px bg-border" />
+   407→        {INSTALL_TARGETS.map((meta, idx) => {
+   408→          if (!status) {
+   409→            return (
+   410→              <li key={meta.id}>
+   411→                <Skeleton className="h-24 w-full rounded-xl" aria-label={`Loading ${meta.name}`} />
+   412→              </li>
+   413→            );
+   414→          }
+   415→          const state = deriveStep(meta.target, status);
+   416→          const isActive = idx === activeStep;
+   417→          const stepTask = task?.target === meta.target ? task : null;
+   418→          const installing = stepTask?.status === 'running';
+   419→          const Icon = STEP_ICONS[meta.target];
+   420→
+   421→          return (
+   422→            <li key={meta.id} className="relative flex items-start gap-4" aria-current={isActive ? 'step' : undefined}>
+   423→              <span
+   424→                aria-hidden
+   425→                className={cn(
+   426→                  'grid h-7 w-7 shrink-0 place-items-center rounded-full border text-xs font-medium transition-colors',
+   427→                  state.found
+   428→                    ? 'border-transparent bg-primary text-primary-foreground'
+   429→                    : isActive
+   430→                      ? 'border-primary text-foreground'
+   431→                      : 'border-transparent bg-muted text-muted-foreground',
+   432→                )}
+   433→              >
+   434→                {idx + 1}
+   435→              </span>
+   436→              <Card className={cn('min-w-0 flex-1 gap-3 p-4 sm:p-5', isActive && 'border-primary/40')}>
+   437→                <div className="flex flex-col gap-2">
+   438→                  <div className="flex flex-wrap items-center gap-2">
+   439→                    <Icon className="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden />
+   440→                    <h3 className="text-sm font-medium">{meta.name}</h3>
+   441→                    <StatusBadge state={state} />
+   442→                    {!meta.required && !state.found && (
+   443→                      <Badge variant="outline" className="text-muted-foreground">Optional</Badge>
+   444→                    )}
+   445→                    {state.found && probeManaged(meta.target, status) && (
+   446→                      <Badge variant="secondary">Managed by Cuttiko</Badge>
+   447→                    )}
+   448→                  </div>
+   449→                  <p className="mt-0.5 text-xs text-muted-foreground">{meta.role}</p>
+   450→                  <p className="truncate font-mono text-xs text-muted-foreground" title={state.detail}>
+   451→                    {state.detail}
+   452→                  </p>
+   453→                </div>
+   454→
+   455→                {/* Install progress */}
+   456→                {stepTask && stepTask.status === 'running' && (
+   457→                  <div className="flex flex-col gap-2 border-t border-border pt-3">
+   458→                    <div className="flex items-center gap-2 text-sm text-muted-foreground">
+   459→                      <Loader2 className="h-4 w-4 shrink-0 animate-spin" aria-hidden />
+   460→                      <span className="min-w-0 flex-1">{stepTask.detail}</span>
+   461→                    </div>
+   462→                    <div className="flex items-center gap-3">
+   463→                      <Progress
+   464→                        value={stepTask.percent ?? null}
+   465→                        className="h-2 flex-1"
+   466→                        aria-label={`${meta.name} install progress`}
+   467→                      />
+   468→                      <Button variant="outline" size="sm" className="shrink-0" onClick={() => void cancelInstall()}>
+   469→                        <X className="h-4 w-4" aria-hidden />
+   470→                        Cancel
+   471→                      </Button>
+   472→                    </div>
+   473→                    {stepTask.receivedBytes > 0 && (
+   474→                      <p className="font-mono text-xs tabular-nums text-muted-foreground">
+   475→                        {bytesHuman(stepTask.receivedBytes)}
+   476→                        {stepTask.totalBytes ? ` / ${bytesHuman(stepTask.totalBytes)}` : ''}
+   477→                      </p>
+   478→                    )}
+   479→                  </div>
+   480→                )}
+   481→
+   482→                {/* Install failed */}
+   483→                {stepTask && stepTask.status === 'error' && (
+   484→                  <Alert variant="destructive">
+   485→                    <CircleAlert aria-hidden />
+   486→                    <AlertTitle>Install failed</AlertTitle>
+   487→                    <AlertDescription className="flex flex-col gap-2">
+   488→                      <span className="whitespace-pre-line break-words">{stepTask.error ?? stepTask.detail}</span>
+   489→                      <span className="flex flex-wrap gap-2">
+   490→                        <Button size="sm" variant="outline" onClick={() => void handleInstall(meta.target)}>
+   491→                          Try again
+   492→                        </Button>
+   493→                        <Button size="sm" variant="ghost" onClick={() => setManualTarget(meta.target)}>
+   494→                          Manual install
+   495→                        </Button>
+   496→                        <Button size="sm" variant="ghost" onClick={() => void refresh()}>
+   497→                          <RefreshCw className="h-4 w-4" aria-hidden />
+   498→                          Re-check
+   499→                        </Button>
+   500→                      </span>
+   501→                    </AlertDescription>
+   502→                  </Alert>
+   503→                )}
+   504→
+   505→                {/* Install cancelled */}
+   506→                {stepTask && stepTask.status === 'cancelled' && (
+   507→                  <p className="flex items-center gap-2 text-sm text-muted-foreground" role="status">
+   508→                    <CircleAlert className="h-4 w-4 shrink-0 text-warning" aria-hidden />
+   509→                    <span className="min-w-0 whitespace-pre-line break-words">{stepTask.error ?? stepTask.detail}</span>
+   510→                  </p>
+   511→                )}
+   512→
+   513→                {/* Installed via Cuttiko */}
+   514→                {stepTask && stepTask.status === 'done' && (
+   515→                  <div className="flex flex-col gap-1 border-t border-border pt-3">
+   516→                    <Badge variant="outline" className="w-fit gap-1.5">
+   517→                      <CheckCircle2 className="h-3.5 w-3.5 text-success" aria-hidden />
+   518→                      Installed via Cuttiko
+   519→                    </Badge>
+   520→                    {stepTask.resultPath && (
+   521→                      <p className="break-all font-mono text-xs text-muted-foreground">{stepTask.resultPath}</p>
+   522→                    )}
+   523→                  </div>
+   524→                )}
+   525→
+   526→                {/* Actions */}
+   527→                {!installing && (
+   528→                  <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center">
+   529→                    {!state.found && (
+   530→                      <>
+   531→                        <Button
+   532→                          size="lg"
+   533→                          onClick={() => void handleInstall(meta.target)}
+   534→                          disabled={running || !meta.installable}
+   535→                        >
+   536→                          <Download className="h-4 w-4" aria-hidden />
+   537→                          Install via Cuttiko
+   538→                        </Button>
+   539→                        <Button size="lg" variant="outline" onClick={() => setManualTarget(meta.target)}>
+   540→                          <Terminal className="h-4 w-4" aria-hidden />
+   541→                          Manual install
+   542→                        </Button>
+   543→                      </>
+   544→                    )}
+   545→
+   546→                    {/* Model selection for installable models */}
+   547→                    {meta.target === 'whisper-model' && !state.found && (
+   548→                      <Select value={whisperModelFile} onValueChange={(v) => setSelection({ whisperModelFile: v })}>
+   549→                        <SelectTrigger size="sm" className="w-full sm:w-44" aria-label="Whisper model">
+   550→                          <SelectValue />
+   551→                        </SelectTrigger>
+   552→                        <SelectContent>
+   553→                          {WHISPER_MODEL_CHOICES.map((m) => (
+   554→                            <SelectItem key={m.file} value={m.file}>
+   555→                              {m.label} · {m.sizeLabel}
+   556→                            </SelectItem>
+   557→                          ))}
+   558→                        </SelectContent>
+   559→                      </Select>
+   560→                    )}
+   561→                    {meta.target === 'ollama-model' && !state.found && (
+   562→                      <Select value={ollamaModelTag} onValueChange={(v) => setSelection({ ollamaModelTag: v })}>
+   563→                        <SelectTrigger size="sm" className="w-full sm:w-60" aria-label="Ollama model">
+   564→                          <SelectValue />
+   565→                        </SelectTrigger>
+   566→                        <SelectContent>
+   567→                          {OLLAMA_MODEL_CHOICES.map((m) => (
+   568→                            <SelectItem key={m.tag} value={m.tag}>
+   569→                              {m.label} · {m.sizeLabel} — {m.hint}
+   570→                            </SelectItem>
+   571→                          ))}
+   572→                        </SelectContent>
+   573→                      </Select>
+   574→                    )}
+   575→
+   576→                    {/* Ollama server lifecycle extras */}
+   577→                    {meta.target === 'ollama-server' && !state.found && status.ollama.binaryPresent && (
+   578→                      <Button
+   579→                        size="lg"
+   580→                        variant="secondary"
+   581→                        onClick={async () => {
+   582→                          try {
+   583→                            const res = await import('@/lib/cuttiko/client/api').then((m) => m.cuttikoApi.ollamaManage('start'));
+   584→                            toast.success(res.running ? 'Ollama server started' : 'Server did not start — check the terminal');
+   585→                            await refresh();
+   586→                          } catch (e) {
+   587→                            toast.error(e instanceof Error ? e.message : 'Could not start Ollama');
+   588→                          }
+   589→                        }}
+   590→                      >
+   591→                        <Play className="h-4 w-4" aria-hidden />
+   592→                        Start server
+   593→                      </Button>
+   594→                    )}
+   595→                    {meta.target === 'ollama-server' && state.found && status.ollama.managedRunning && (
+   596→                      <Button
+   597→                        size="lg"
+   598→                        variant="ghost"
+   599→                        onClick={async () => {
+   600→                          try {
+   601→                            await import('@/lib/cuttiko/client/api').then((m) => m.cuttikoApi.ollamaManage('stop'));
+   602→                            toast.success('Ollama server stopped');
+   603→                            await refresh();
+   604→                          } catch (e) {
+   605→                            toast.error(e instanceof Error ? e.message : 'Could not stop Ollama');
+   606→                          }
+   607→                        }}
+   608→                      >
+   609→                        <Square className="h-4 w-4" aria-hidden />
+   610→                        Stop server
+   611→                      </Button>
+   612→                    )}
+   613→
+   614→                    {state.found && (
+   615→                      <>
+   616→                        <Button variant="secondary" onClick={() => setManualTarget(meta.target)}>
+   617→                          Change path
+   618→                        </Button>
+   619→                        {idx < INSTALL_TARGETS.length - 1 ? (
+   620→                          <Button onClick={() => setActiveStep(idx + 1)}>
+   621→                            Continue
+   622→                            <ArrowRight className="h-4 w-4" aria-hidden />
+   623→                          </Button>
+   624→                        ) : (
+   625→                          <Button variant="secondary" onClick={() => navigate('home')}>
+   626→                            Done — open Cuttiko
+   627→                            <ArrowRight className="h-4 w-4" aria-hidden />
+   628→                          </Button>
+   629→                        )}
+   630→                      </>
+   631→                    )}
+   632→
+   633→                    {meta.target === 'ytdlp' && !state.found && (
+   634→                      <Button variant="ghost" size="sm" onClick={() => setActiveStep(idx + 1)}>
+   635→                        Skip for now
+   636→                      </Button>
+   637→                    )}
+   638→                  </div>
+   639→                )}
+   640→              </Card>
+   641→            </li>
+   642→          );
+   643→        })}
+   644→      </ol>
+   645→
+   646→      {/* ── Footer actions ─────────────────────────────────────── */}
+   647→      <div className="flex flex-col gap-3">
+   648→        <div className="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-center">
+   649→          <Button variant="outline" size="lg" onClick={() => navigate('home')}>
+   650→            Back to Home
+   651→          </Button>
+   652→          {!allRequired && (
+   653→            <Button variant="secondary" size="lg" onClick={() => void enableDemo()}>
+   654→              Continue in demo mode
+   655→            </Button>
+   656→          )}
+   657→          <span className="text-xs text-muted-foreground">
+   658→            {status
+   659→              ? `${requiredReady}/${requiredTotal} required engines ready`
+   660→              : 'Probing…'}
+   661→          </span>
+   662→        </div>
+   663→        <p className="font-mono text-xs text-muted-foreground">
+   664→          Downloads land in .cuttiko/bin and .cuttiko/models — official upstream sources only.
+   665→        </p>
+   666→      </div>
+   667→
+   668→      {/* ── Manual setup dialog ────────────────────────────────── */}
+   669→      <ManualSetupDialog />
+   670→    </div>
+   671→  );
+   672→}
+   673→
+   674→/**
+   675→ * ManualSetupDialog: instructions + path/URL field per target; saving
+   676→ * re-probes instantly so "manual" setup feels first-class.
+   677→ */
+   678→function ManualSetupDialog(): React.ReactElement {
+   679→  const manualTarget = useSetupStore((s) => s.manualTarget);
+   680→  const setManualTarget = useSetupStore((s) => s.setManualTarget);
+   681→  const refresh = useSetupStore((s) => s.refresh);
+   682→  const loading = useSetupStore((s) => s.loading);
+   683→  const ollamaModelTag = useSetupStore((s) => s.ollamaModelTag);
+   684→  const setSelection = useSetupStore((s) => s.setSelection);
+   685→  const engines = useSettingsStore((s) => s.engines);
+   686→  const updateEngines = useSettingsStore((s) => s.updateEngines);
+   687→
+   688→  const [draft, setDraft] = React.useState('');
+   689→  const [saving, setSaving] = React.useState(false);
+   690→
+   691→  React.useEffect(() => {
+   692→    if (!manualTarget) return;
+   693→    const map: Partial<Record<InstallTarget, string>> = {
+   694→      ffmpeg: engines.ffmpegPath,
+   695→      ytdlp: engines.ytdlpPath,
+   696→      'whisper-bin': engines.whisperBin,
+   697→      'whisper-model': engines.whisperModel,
+   698→      'ollama-server': engines.ollamaUrl,
+   699→      'ollama-model': engines.ollamaModel,
+   700→    };
+   701→    setDraft(map[manualTarget] ?? '');
+   702→  }, [manualTarget, engines]);
+   703→
+   704→  if (!manualTarget) return <></>;
+   705→
+   706→  const docs = MANUAL_DOCS[manualTarget];
+   707→  const isPath = manualTarget !== 'ollama-server' && manualTarget !== 'ollama-model';
+   708→
+   709→  const save = async (): Promise<void> => {
+   710→    setSaving(true);
+   711→    try {
+   712→      switch (manualTarget) {
+   713→        case 'ffmpeg':
+   714→          await updateEngines({ ffmpegPath: draft.trim() });
+   715→          break;
+   716→        case 'ytdlp':
+   717→          await updateEngines({ ytdlpPath: draft.trim() });
+   718→          break;
+   719→        case 'whisper-bin':
+   720→          await updateEngines({ whisperBin: draft.trim() });
+   721→          break;
+   722→        case 'whisper-model':
+   723→          await updateEngines({ whisperModel: draft.trim() });
+   724→          break;
+   725→        case 'ollama-server':
+   726→          await updateEngines({ ollamaUrl: draft.trim() || 'http://127.0.0.1:11434' });
+   727→          break;
+   728→        case 'ollama-model':
+   729→          await updateEngines({ ollamaModel: ollamaModelTag });
+   730→          break;
+   731→      }
+   732→      await refresh();
+   733→      toast.success('Saved — engines re-checked');
+   734→      setManualTarget(null);
+   735→    } catch (e) {
+   736→      toast.error(e instanceof Error ? e.message : 'Save failed');
+   737→    } finally {
+   738→      setSaving(false);
+   739→    }
+   740→  };
+   741→
+   742→  return (
+   743→    <Dialog open onOpenChange={(open) => !open && setManualTarget(null)}>
+   744→      <DialogContent className="sm:max-w-lg">
+   745→        <DialogHeader>
+   746→          <DialogTitle>{docs.title}</DialogTitle>
+   747→          <DialogDescription>
+   748→            Automatic install is not always available — any engine installed yourself works exactly the same. Cuttiko
+   749→            re-checks the moment you save.
+   750→          </DialogDescription>
+   751→        </DialogHeader>
+   752→
+   753→        <div className="flex flex-col gap-4">
+   754→          <div className="rounded-lg border border-border bg-muted p-3">
+   755→            <ol className="list-decimal space-y-2 pl-4">
+   756→              {docs.lines.map((line) => (
+   757→                <li key={line} className="break-all font-mono text-xs text-muted-foreground">
+   758→                  {line}
+   759→                </li>
+   760→              ))}
+   761→            </ol>
+   762→            {docs.link && (
+   763→              <a
+   764→                href={docs.link.href}
+   765→                target="_blank"
+   766→                rel="noreferrer"
+   767→                className="mt-3 inline-flex items-center gap-1.5 text-xs font-medium text-primary hover:underline"
+   768→              >
+   769→                <ExternalLink className="h-3.5 w-3.5" aria-hidden />
+   770→                {docs.link.label}
+   771→              </a>
+   772→            )}
+   773→          </div>
+   774→
+   775→          {manualTarget === 'ffmpeg' && (
+   776→            <PathField id="ffmpeg-path" label="ffmpeg binary (absolute path — leave empty for auto)" value={draft} onChange={setDraft} placeholder="/usr/bin/ffmpeg or C:\tools\ffmpeg.exe" />
+   777→          )}
+   778→          {manualTarget === 'ytdlp' && (
+   779→            <PathField id="ytdlp-path" label="yt-dlp binary (absolute path — leave empty for auto)" value={draft} onChange={setDraft} placeholder="/usr/local/bin/yt-dlp" />
+   780→          )}
+   781→          {manualTarget === 'whisper-bin' && (
+   782→            <PathField id="whisper-bin-path" label="whisper-cli binary (absolute path — leave empty for auto)" value={draft} onChange={setDraft} placeholder="/usr/local/bin/whisper-cli" />
+   783→          )}
+   784→          {manualTarget === 'whisper-model' && (
+   785→            <PathField id="whisper-model-path" label="ggml model file (absolute path — leave empty for auto)" value={draft} onChange={setDraft} placeholder="/path/to/ggml-base.bin" />
+   786→          )}
+   787→          {manualTarget === 'ollama-server' && (
+   788→            <PathField id="ollama-url" label="Ollama server URL" value={draft} onChange={setDraft} placeholder="http://127.0.0.1:11434" />
+   789→          )}
+   790→          {manualTarget === 'ollama-model' && (
+   791→            <div className="flex flex-col gap-2">
+   792→              <Label htmlFor="ollama-model-select">Model to use for analysis</Label>
+   793→              <Select value={ollamaModelTag} onValueChange={(v) => setSelection({ ollamaModelTag: v })}>
+   794→                <SelectTrigger id="ollama-model-select" aria-label="Ollama model">
+   795→                  <SelectValue />
+   796→                </SelectTrigger>
+   797→                <SelectContent>
+   798→                  {OLLAMA_MODEL_CHOICES.map((m) => (
+   799→                    <SelectItem key={m.tag} value={m.tag}>
+   800→                      {m.label} · {m.sizeLabel}
+   801→                    </SelectItem>
+   802→                  ))}
+   803→                </SelectContent>
+   804→              </Select>
+   805→              <p className="text-xs text-muted-foreground">
+   806→                The model must be pulled first (see the command above). Empty selection means auto-pick the first installed model.
+   807→              </p>
+   808→            </div>
+   809→          )}
+   810→        </div>
+   811→
+   812→        <DialogFooter className="gap-2">
+   813→          <Button variant="ghost" onClick={() => setManualTarget(null)}>
+   814→            Close
+   815→          </Button>
+   816→          <Button variant="outline" onClick={() => void refresh()} disabled={loading}>
+   817→            <RefreshCw className={cn('h-4 w-4', loading && 'animate-spin')} aria-hidden />
+   818→            Re-check
+   819→          </Button>
+   820→          <Button onClick={() => void save()} disabled={saving}>
+   821→            {saving && <Loader2 className="h-4 w-4 animate-spin" aria-hidden />}
+   822→            {isPath ? 'Save & re-check' : 'Save'}
+   823→          </Button>
+   824→        </DialogFooter>
+   825→      </DialogContent>
+   826→    </Dialog>
+   827→  );
+   828→}
+   829→
+   830→/** A labeled path/URL input row. */
+   831→function PathField(props: {
+   832→  id: string;
+   833→  label: string;
+   834→  value: string;
+   835→  onChange: (v: string) => void;
+   836→  placeholder: string;
+   837→}): React.ReactElement {
+   838→  return (
+   839→    <div className="flex flex-col gap-2">
+   840→      <Label htmlFor={props.id}>{props.label}</Label>
+   841→      <Input
+   842→        id={props.id}
+   843→        value={props.value}
+   844→        onChange={(e) => props.onChange(e.target.value)}
+   845→        placeholder={props.placeholder}
+   846→        className="font-mono text-xs"
+   847→        spellCheck={false}
+   848→        autoComplete="off"
+   849→      />
+   850→    </div>
+   851→  );
+   852→}
+   853→

@@ -296,7 +296,7 @@ export function OnboardingScreen(): React.ReactElement {
               </p>
             </div>
 
-            <div className="grid gap-3 sm:grid-cols-2">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               {capabilities.map((c) => (
                 <EngineCard key={c.provider} capability={c} />
               ))}

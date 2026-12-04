@@ -23,8 +23,10 @@ import { SourceTabs } from '@/components/cuttiko/home/SourceTabs';
 import { UrlInput } from '@/components/cuttiko/home/UrlInput';
 import { DropZone } from '@/components/cuttiko/home/DropZone';
 import { VideoCard } from '@/components/cuttiko/home/VideoCard';
+import { DownloadOptions } from '@/components/cuttiko/home/DownloadOptions';
 import { ClipSettingsPanel } from '@/components/cuttiko/home/ClipSettingsPanel';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
+import type { Source } from '@/lib/cuttiko/shared/types';
 
 /** Home screen: pick a source, tune clip settings, start the job. */
 export function HomeScreen(): React.ReactElement {
@@ -32,6 +34,8 @@ export function HomeScreen(): React.ReactElement {
   const source = useSourceStore((s) => s.source);
   const meta = useSourceStore((s) => s.meta);
   const tab = useSourceStore((s) => s.tab);
+  const ytQuality = useSourceStore((s) => s.ytQuality);
+  const ytAudio = useSourceStore((s) => s.ytAudio);
   const clear = useSourceStore((s) => s.clear);
   const clipSettings = useSettingsStore((s) => s.clipSettings);
   const demoMode = useSettingsStore((s) => s.engines.demoMode);
@@ -45,7 +49,14 @@ export function HomeScreen(): React.ReactElement {
       toast.error('Settings are invalid — check min/max durations.');
       return;
     }
-    await begin(source, clipSettings);
+    // Final descriptor: quality/audio ride along for YouTube downloads and
+    // the inspected metadata rides along for disk videos so the pipeline can
+    // skip validation/metadata/download entirely.
+    const finalSource: Source =
+      source.type === 'youtube'
+        ? { type: 'youtube', url: source.url, quality: ytQuality, audio: ytAudio }
+        : { type: 'local', uploadId: source.uploadId, fileName: source.fileName, meta };
+    await begin(finalSource, clipSettings);
     navigate('processing');
   };
 
@@ -96,6 +107,7 @@ export function HomeScreen(): React.ReactElement {
         <CardContent className="flex flex-col gap-4">
           <SourceTabs />
           {tab === 'youtube' ? <UrlInput /> : <DropZone />}
+          {tab === 'youtube' ? <DownloadOptions /> : null}
         </CardContent>
       </Card>
 

@@ -24,6 +24,8 @@ interface JobState {
   status: 'idle' | 'running' | 'complete' | 'error' | 'cancelled' | 'interrupted';
   jobId: string | null;
   phase: Phase | null;
+  /** Where the current job's video came from (drives stepper skip display). */
+  sourceType: 'youtube' | 'local' | null;
   percent: number;
   phasePercent: number | null;
   detail: string;
@@ -101,6 +103,7 @@ export const useJobStore = create<JobState>((set, get) => ({
   status: 'idle',
   jobId: null,
   phase: null,
+  sourceType: null,
   percent: 0,
   phasePercent: null,
   detail: '',
@@ -120,6 +123,7 @@ export const useJobStore = create<JobState>((set, get) => ({
       starting: true,
       jobId: null,
       phase: 'validate',
+      sourceType: source.type,
       percent: 0,
       phasePercent: null,
       detail: 'Starting…',
@@ -192,6 +196,7 @@ export const useJobStore = create<JobState>((set, get) => ({
       status: 'idle',
       jobId: null,
       phase: null,
+      sourceType: null,
       percent: 0,
       phasePercent: null,
       detail: '',
@@ -218,11 +223,13 @@ export const useJobStore = create<JobState>((set, get) => ({
       status: snapshot.status === 'running' ? 'running' : snapshot.status,
       jobId: snapshot.jobId,
       phase: snapshot.phase,
+      sourceType: snapshot.sourceType,
       percent: snapshot.percent,
       phasePercent: snapshot.phasePercent,
       detail: snapshot.detail,
       runtimeLabel: snapshot.runtimeLabel,
-      startedAt: null,
+      // A running snapshot keeps ticking: reconstruct its wall-clock base.
+      startedAt: snapshot.status === 'running' ? Date.now() - snapshot.elapsedMs : null,
       elapsedMs: snapshot.elapsedMs,
       meta: snapshot.meta,
       clips: snapshot.clips,

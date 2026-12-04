@@ -7,7 +7,7 @@
 
 import { create } from 'zustand';
 import { cuttikoApi, ApiRequestError } from '@/lib/cuttiko/client/api';
-import type { Source, VideoMeta } from '@/lib/cuttiko/shared/types';
+import type { Source, VideoMeta, YtAudio, YtQuality } from '@/lib/cuttiko/shared/types';
 
 /** Source tab id. */
 export type SourceTab = 'youtube' | 'disk';
@@ -21,6 +21,10 @@ interface SourceState {
   inspecting: boolean;
   uploading: boolean;
   error: string | null;
+  /** Selected YouTube video quality (height cap / best). */
+  ytQuality: YtQuality;
+  /** Selected YouTube audio container. */
+  ytAudio: YtAudio;
 
   /**
    * Switch source tab (clears the resolved source).
@@ -56,6 +60,20 @@ interface SourceState {
    * Clear the resolved source (VideoCard X button).
    */
   clear: () => void;
+
+  /**
+   * Set the YouTube download quality tier.
+   *
+   * @param q Quality tier.
+   */
+  setYtQuality: (q: YtQuality) => void;
+
+  /**
+   * Set the YouTube audio container.
+   *
+   * @param a Audio container.
+   */
+  setYtAudio: (a: YtAudio) => void;
 }
 
 export const useSourceStore = create<SourceState>((set) => ({
@@ -66,6 +84,8 @@ export const useSourceStore = create<SourceState>((set) => ({
   inspecting: false,
   uploading: false,
   error: null,
+  ytQuality: '1080',
+  ytAudio: 'best',
 
   setTab: (tab) => set({ tab, source: null, meta: null, error: null }),
 
@@ -116,4 +136,8 @@ export const useSourceStore = create<SourceState>((set) => ({
   },
 
   clear: () => set({ source: null, meta: null, error: null }),
+
+  setYtQuality: (q) => set({ ytQuality: q }),
+
+  setYtAudio: (a) => set({ ytAudio: a }),
 }));

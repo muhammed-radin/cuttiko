@@ -66,7 +66,7 @@ export function ClipSettingsPanel(): React.ReactElement {
           <CardDescription>Presets tune everything at once — or dial in count, length and quality below.</CardDescription>
         </CardHeader>
         <CardContent className="flex flex-col gap-6">
-          <div role="group" aria-label="Presets" className="grid gap-2 sm:grid-cols-3">
+          <div role="group" aria-label="Presets" className="grid grid-cols-1 gap-2 sm:grid-cols-3">
             {CLIP_PRESETS.map((preset) => {
               const active = activePreset === preset.key;
               return (
@@ -150,7 +150,7 @@ export function ClipSettingsPanel(): React.ReactElement {
               aria-labelledby="clip-quality-label"
               value={clipSettings.qualityMode}
               onValueChange={(v) => void updateClipSettings({ qualityMode: v as ClipSettings['qualityMode'] })}
-              className="grid gap-2 sm:grid-cols-3"
+              className="grid grid-cols-1 gap-2 sm:grid-cols-3"
             >
               {QUALITY_OPTIONS.map((opt) => {
                 const checked = clipSettings.qualityMode === opt.value;
